@@ -1,0 +1,577 @@
+import { randomUUID } from 'node:crypto'
+import http from 'node:http'
+import { RTCPeerConnection, useH264, useOPUS } from 'werift'
+import { DeepSeekBrain } from '../brain/deepseek-brain.mjs'
+import { validateConfig } from '../config.mjs'
+import { decodeH264KeyframeToJpeg, FrameStore, resolveFfmpegPath } from '../media/frame-decoder.mjs'
+import { H264Depacketizer } from '../media/h264-depacketizer.mjs'
+import {
+  applySafetyPolicy,
+  buildComputerCommands,
+  buildError,
+  buildHandshakeResponse,
+  buildInputAccepted,
+  buildSessionClosed,
+  buildSessionCreated,
+  compileActionToSkydiveCommand,
+  hasValidH264VideoAnswer,
+  isTerminalCommand,
+  parseClientEvent,
+  parseHandshakeRequest,
+} from '../protocol/skydive.mjs'
+
+function sleep(ms, signal) {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason || new Error('Aborted'))
+    }
+    if (signal) {
+      if (signal.aborted) {
+        clearTimeout(timer)
+        reject(signal.reason || new Error('Aborted'))
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+    }
+  })
+}
+
+function readRequestBody(req, maxBytes = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let total = 0
+    req.on('data', chunk => {
+      total += chunk.length
+      if (total > maxBytes) {
+        reject(new Error('Request body exceeds limit'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    req.on('error', reject)
+  })
+}
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload)
+  res.writeHead(statusCode, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+  })
+  res.end(body)
+}
+
+function waitForIceGathering(pc, timeoutMs = 2500) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve()
+  return new Promise(resolve => {
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(finish, timeoutMs)
+    pc.iceGatheringStateChange.subscribe(state => {
+      if (state === 'complete') finish()
+    })
+  })
+}
+
+export class SkydiveBridgeServer {
+  #server = null
+  #sessions = new Map()
+  #listeningPort = 0
+  #stats = {
+    handshakes: 0,
+    framesReceived: 0,
+    keyframesDecoded: 0,
+    turnsExecuted: 0,
+    commandsSent: 0,
+    commandAcks: 0,
+    errors: 0,
+    lastDecodeMs: null,
+    lastModelMs: null,
+    lastFrameDims: null,
+  }
+
+  constructor({ ctx = null, config = {}, modelFn = null, fetchImpl = globalThis.fetch, onEvent = null } = {}) {
+    const validated = validateConfig(config)
+    if (validated.issues) {
+      throw new Error(`Invalid SkydiveBridgeServer config: ${validated.issues.map(i => i.message).join('; ')}`)
+    }
+    this.ctx = ctx
+    this.config = validated.value
+    this.ffmpegPath = resolveFfmpegPath(this.config.ffmpegPath)
+    this.brain = new DeepSeekBrain({ ctx, config: this.config, modelFn, fetchImpl })
+    this.onEvent = typeof onEvent === 'function' ? onEvent : null
+  }
+
+  get running() {
+    return this.#server !== null
+  }
+
+  get port() {
+    return this.#listeningPort
+  }
+
+  get url() {
+    if (!this.#server) return null
+    return `http://${this.config.host}:${this.#listeningPort}`
+  }
+
+  get sdUrl() {
+    const u = this.url
+    return u ? `${u}/realtime/sd` : null
+  }
+
+  status() {
+    let routeInfo = null
+    try {
+      const sel = this.brain.selectChannel()
+      routeInfo = { channel: sel.channel, model: sel.model }
+    } catch (err) {
+      routeInfo = { channel: 'unavailable', error: err.message }
+    }
+    return {
+      running: this.running,
+      url: this.url,
+      sdUrl: this.sdUrl,
+      ffmpegPath: this.ffmpegPath || null,
+      activeSessions: this.#sessions.size,
+      route: routeInfo,
+      safetyMode: this.config.safetyMode,
+      coordSpace: this.config.coordSpace,
+      stats: { ...this.#stats },
+      sessions: Array.from(this.#sessions.values()).map(s => ({
+        id: s.id,
+        model: s.model,
+        dcOpen: Boolean(s.dc && s.dc.readyState === 'open'),
+        framesReceived: s.framesReceived,
+        keyframesDecoded: s.keyframesDecoded,
+        turns: s.turns,
+        lastFrameDims: s.frames.latest ? { width: s.frames.latest.width, height: s.frames.latest.height } : null,
+        lastError: s.lastError,
+      })),
+    }
+  }
+
+  async start() {
+    if (this.#server) return this.status()
+    const server = http.createServer((req, res) => {
+      this.#handleHttp(req, res).catch(err => {
+        this.#stats.errors += 1
+        this.#emit({ type: 'error', error: err.message })
+        if (!res.headersSent) {
+          sendJson(res, 500, { error: { code: 'internal_error', message: err.message } })
+        }
+      })
+    })
+    await new Promise((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(this.config.port, this.config.host, () => {
+        server.off('error', reject)
+        resolve()
+      })
+    })
+    this.#server = server
+    const addr = server.address()
+    this.#listeningPort = typeof addr === 'object' && addr ? addr.port : this.config.port
+    this.#emit({ type: 'server.started', url: this.url, sdUrl: this.sdUrl })
+    return this.status()
+  }
+
+  async stop() {
+    const closing = Array.from(this.#sessions.values())
+    this.#sessions.clear()
+    for (const session of closing) {
+      await this.#closeSession(session, 'server_stopped')
+    }
+    if (this.#server) {
+      const server = this.#server
+      this.#server = null
+      this.#listeningPort = 0
+      await new Promise(resolve => server.close(() => resolve()))
+    }
+    this.#emit({ type: 'server.stopped' })
+    return this.status()
+  }
+
+  #emit(event) {
+    if (this.onEvent) {
+      try { this.onEvent(event) } catch {}
+    }
+  }
+
+  async #handleHttp(req, res) {
+    const reqUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`)
+    if (req.method === 'GET' && reqUrl.pathname === '/health') {
+      sendJson(res, 200, { ok: true, ...this.status() })
+      return
+    }
+    if (req.method === 'POST' && reqUrl.pathname === '/realtime/sd') {
+      if (this.config.authToken) {
+        const auth = String(req.headers.authorization || '')
+        if (auth !== `Bearer ${this.config.authToken}`) {
+          sendJson(res, 401, { error: { code: 'unauthorized', message: 'Invalid bearer token' } })
+          return
+        }
+      }
+      const raw = await readRequestBody(req)
+      const parsed = parseHandshakeRequest(raw)
+      if (parsed.error) {
+        sendJson(res, 400, { error: { code: 'bad_request', message: parsed.error } })
+        return
+      }
+      const session = await this.#createWebRtcSession(parsed)
+      this.#stats.handshakes += 1
+      this.#emit({ type: 'handshake.created', sessionId: session.id, model: session.model })
+      // dsh-Go SkydiveProtocol.kt strictly requires HTTP 201 Created!
+      sendJson(res, 201, buildHandshakeResponse(session.id, session.answerSdp))
+      return
+    }
+    sendJson(res, 404, { error: { code: 'not_found', message: `${req.method} ${reqUrl.pathname}` } })
+  }
+
+  async #createWebRtcSession({ offerSdp, model, computer }) {
+    const sessionId = `sd_${randomUUID().replaceAll('-', '').slice(0, 16)}`
+    const pc = new RTCPeerConnection({
+      codecs: {
+        video: [useH264()],
+        audio: [useOPUS()],
+      },
+    })
+
+    const session = {
+      id: sessionId,
+      model: model || this.config.model,
+      computer,
+      pc,
+      dc: null,
+      answerSdp: '',
+      frames: new FrameStore(),
+      videoReceiver: null,
+      videoSsrc: null,
+      depacketizer: null,
+      decoding: false,
+      pendingDecodeUnit: null,
+      batchSeq: 0,
+      turns: 0,
+      framesReceived: 0,
+      keyframesDecoded: 0,
+      lastError: null,
+      activeAbort: null,
+      pendingAcks: new Map(),
+      closed: false,
+    }
+
+    const requestKeyframe = () => {
+      if (session.closed) return
+      const rx = session.videoReceiver
+      const ssrc = session.videoSsrc
+      if (rx && ssrc != null && typeof rx.sendRtcpPLI === 'function') {
+        try { rx.sendRtcpPLI(ssrc) } catch {}
+      }
+    }
+    session.requestKeyframe = requestKeyframe
+
+    const processDecode = async (unit) => {
+      if (session.closed) return
+      if (session.decoding) {
+        if (unit.isKeyframe) session.pendingDecodeUnit = unit
+        return
+      }
+      session.decoding = true
+      try {
+        const decoded = await decodeH264KeyframeToJpeg(unit.annexB, {
+          ffmpegPath: this.ffmpegPath,
+          timeoutMs: 4000,
+        })
+        if (session.closed) return
+        const stored = session.frames.update(decoded)
+        session.keyframesDecoded += 1
+        this.#stats.keyframesDecoded += 1
+        this.#stats.lastDecodeMs = decoded.decodeMs
+        this.#stats.lastFrameDims = { width: decoded.width, height: decoded.height }
+        this.#emit({
+          type: 'frame.decoded',
+          sessionId: session.id,
+          seq: stored.seq,
+          width: stored.width,
+          height: stored.height,
+          decodeMs: stored.decodeMs,
+        })
+      } catch (err) {
+        session.lastError = err.message
+        this.#stats.errors += 1
+        this.#emit({ type: 'frame.decode_error', sessionId: session.id, error: err.message })
+      } finally {
+        session.decoding = false
+        const queued = session.pendingDecodeUnit
+        session.pendingDecodeUnit = null
+        if (queued && !session.closed) {
+          processDecode(queued)
+        }
+      }
+    }
+
+    session.depacketizer = new H264Depacketizer(unit => {
+      session.framesReceived += 1
+      this.#stats.framesReceived += 1
+      if (unit.isKeyframe && (unit.hasSps && unit.hasPps || session.frames.latest)) {
+        processDecode(unit)
+      } else if (unit.isKeyframe && !session.frames.latest) {
+        // Need SPS/PPS before decoding IDR
+        requestKeyframe()
+      }
+    })
+
+    pc.onTrack.subscribe(track => {
+      if (track.kind !== 'video') return
+      const transceiver = pc.getTransceivers().find(t => t.receiver?.track === track)
+      session.videoReceiver = transceiver?.receiver || null
+      track.onReceiveRtp.subscribe(rtpPacket => {
+        if (session.closed) return
+        session.videoSsrc = rtpPacket.header?.ssrc ?? session.videoSsrc
+        session.depacketizer.pushPacket({
+          payload: rtpPacket.payload,
+          sequenceNumber: rtpPacket.header?.sequenceNumber,
+          timestamp: rtpPacket.header?.timestamp,
+          marker: rtpPacket.header?.marker,
+        })
+      })
+      // Request an initial IDR keyframe once the video track is attached.
+      setTimeout(() => requestKeyframe(), 100)
+    })
+
+    pc.onDataChannel.subscribe(dc => {
+      if (dc.label && dc.label !== 'skydive_v1') return
+      session.dc = dc
+      const announce = () => {
+        if (session.closed || dc.readyState !== 'open') return
+        this.#sendDc(session, buildSessionCreated(session.id))
+        this.#emit({ type: 'datachannel.open', sessionId: session.id, label: dc.label })
+      }
+      if (dc.readyState === 'open') {
+        announce()
+      } else {
+        dc.stateChanged.subscribe(state => {
+          if (state === 'open') announce()
+          if (state === 'closed') {
+            this.#closeSession(session, 'datachannel_closed').catch(() => {})
+          }
+        })
+      }
+      dc.onMessage.subscribe(raw => {
+        const text = typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8')
+        this.#handleClientMessage(session, text).catch(err => {
+          session.lastError = err.message
+          this.#stats.errors += 1
+          this.#sendDc(session, buildError('bridge_error', err.message))
+        })
+      })
+    })
+
+    pc.connectionStateChange.subscribe(state => {
+      this.#emit({ type: 'webrtc.state', sessionId: session.id, state })
+      if (state === 'failed' || state === 'closed') {
+        this.#closeSession(session, `webrtc_${state}`).catch(() => {})
+      }
+    })
+
+    await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp })
+    const answer = await pc.createAnswer()
+    await pc.setLocalDescription(answer)
+    await waitForIceGathering(pc, 2500)
+
+    const finalSdp = pc.localDescription?.sdp || answer.sdp
+    if (!hasValidH264VideoAnswer(finalSdp)) {
+      await pc.close().catch(() => {})
+      throw new Error('Generated Answer SDP does not contain active H264/90000 video')
+    }
+    session.answerSdp = finalSdp
+    this.#sessions.set(session.id, session)
+    return session
+  }
+
+  #sendDc(session, jsonString) {
+    if (session.closed || !session.dc || session.dc.readyState !== 'open') return false
+    try {
+      session.dc.send(jsonString)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  async #handleClientMessage(session, rawText) {
+    const event = parseClientEvent(rawText)
+    this.#emit({ type: 'client.event', sessionId: session.id, eventType: event.type })
+
+    if (event.type === 'computer.command.results') {
+      for (const r of event.results) {
+        const cmdId = r?.command_id
+        if (cmdId && session.pendingAcks.has(cmdId)) {
+          const resolver = session.pendingAcks.get(cmdId)
+          session.pendingAcks.delete(cmdId)
+          this.#stats.commandAcks += 1
+          resolver(r)
+        }
+      }
+      return
+    }
+
+    if (event.type === 'input.text.append') {
+      const goal = event.text.trim()
+      if (!goal) return
+      // Cancel any running turn loop before starting the new user goal.
+      session.activeAbort?.abort(new Error('Superseded by new user instruction'))
+      const abort = new AbortController()
+      session.activeAbort = abort
+      this.#sendDc(session, buildInputAccepted())
+      this.#runGoalLoop(session, goal, abort.signal).catch(err => {
+        if (abort.signal.aborted || session.closed) return
+        session.lastError = err.message
+        this.#stats.errors += 1
+        this.#sendDc(session, buildError('turn_error', err.message))
+        this.#emit({ type: 'turn.error', sessionId: session.id, error: err.message })
+      })
+    }
+  }
+
+  async #waitForAcks(session, commandIds, signal, timeoutMs = 15000) {
+    if (commandIds.length === 0) return []
+    return new Promise((resolve, reject) => {
+      const received = new Map()
+      const cleanup = () => {
+        clearTimeout(timer)
+        for (const id of commandIds) session.pendingAcks.delete(id)
+        if (signal) signal.removeEventListener('abort', onAbort)
+      }
+      const finish = () => {
+        cleanup()
+        resolve(commandIds.map(id => received.get(id) || { command_id: id, status: 'unknown' }))
+      }
+      const onAbort = () => {
+        cleanup()
+        reject(signal.reason || new Error('Ack wait aborted'))
+      }
+      const timer = setTimeout(finish, timeoutMs)
+      if (signal) {
+        if (signal.aborted) return onAbort()
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+      for (const id of commandIds) {
+        session.pendingAcks.set(id, result => {
+          received.set(id, result)
+          if (received.size >= commandIds.length) finish()
+        })
+      }
+    })
+  }
+
+  async #runGoalLoop(session, goal, signal) {
+    const history = []
+    let lastFrameSeq = 0
+
+    for (let turn = 1; turn <= this.config.maxTurns; turn++) {
+      signal.throwIfAborted()
+      session.requestKeyframe()
+      const frame = await session.frames.waitForFrame({
+        afterSeq: turn === 1 ? 0 : lastFrameSeq,
+        timeoutMs: this.config.frameWaitMs,
+        signal,
+      })
+      signal.throwIfAborted()
+      lastFrameSeq = frame.seq
+
+      const plan = await this.brain.planTurn({ goal, frame, turn, history, signal })
+      signal.throwIfAborted()
+      session.turns += 1
+      this.#stats.turnsExecuted += 1
+      this.#stats.lastModelMs = plan.latencyMs
+
+      const safeActions = applySafetyPolicy(plan.actions, this.config.safetyMode)
+      const frameDims = { width: frame.width, height: frame.height }
+      const compiled = safeActions.map(a => compileActionToSkydiveCommand(a, frameDims, this.config.coordSpace))
+
+      if (compiled.length === 0) {
+        this.#sendDc(session, buildSafetyFinished('completed', plan.thought || 'no actions'))
+        return
+      }
+
+      session.batchSeq += 1
+      const batchSeq = session.batchSeq
+      const commandEntries = compiled.map((cmd, idx) => ({
+        commandId: `cmd_${batchSeq}_${idx + 1}`,
+        command: cmd,
+      }))
+      const payload = buildComputerCommands({
+        batchSeq,
+        commands: commandEntries,
+        inputVideoCaptureNtpMs: frame.capturedAt || Date.now(),
+      })
+      const sent = this.#sendDc(session, payload)
+      if (!sent) throw new Error('DataChannel closed while dispatching commands')
+      this.#stats.commandsSent += commandEntries.length
+      this.#emit({
+        type: 'commands.sent',
+        sessionId: session.id,
+        turn,
+        batchSeq,
+        commands: commandEntries,
+        thought: plan.thought,
+        modelMs: plan.latencyMs,
+        frameDims,
+      })
+
+      const acks = await this.#waitForAcks(
+        session,
+        commandEntries.map(e => e.commandId),
+        signal,
+      )
+      history.push({
+        turn,
+        thought: plan.thought,
+        commands: commandEntries.map(e => e.command.type),
+        acks: acks.map(a => ({ id: a.command_id, status: a.status })),
+      })
+
+      const hitTerminal = compiled.some(isTerminalCommand)
+      if (hitTerminal || !plan.continue) {
+        this.#emit({ type: 'turn.done', sessionId: session.id, turn, reason: hitTerminal ? 'terminal_command' : 'model_stop' })
+        return
+      }
+      if (this.config.settleMs > 0) {
+        await sleep(this.config.settleMs, signal)
+      }
+    }
+    this.#sendDc(session, buildSafetyFinished('max_turns', `Reached maxTurns=${this.config.maxTurns}`))
+  }
+
+  async #closeSession(session, reason = 'normal') {
+    if (session.closed) return
+    session.closed = true
+    this.#sessions.delete(session.id)
+    session.activeAbort?.abort(new Error(`Session closed: ${reason}`))
+    for (const resolver of session.pendingAcks.values()) {
+      try { resolver({ status: 'cancelled' }) } catch {}
+    }
+    session.pendingAcks.clear()
+    try {
+      if (session.dc && session.dc.readyState === 'open') {
+        session.dc.send(buildSessionClosed(reason, ''))
+      }
+    } catch {}
+    try { await session.pc.close() } catch {}
+    this.#emit({ type: 'session.closed', sessionId: session.id, reason })
+  }
+}

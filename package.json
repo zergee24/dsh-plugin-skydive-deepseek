@@ -1,0 +1,85 @@
+{
+  "name": "dsh-plugin-skydive-deepseek",
+  "version": "0.1.0-poc.1",
+  "description": "Route-B PoC: dsh-Go 2.3.2 Skydive WebRTC protocol bridge plugin powered by DeepSeek V4.1 Flash",
+  "private": true,
+  "type": "module",
+  "main": "src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "engines": {
+    "node": ">=24",
+    "dsh": ">=0.3.0-rc.2 <0.4.0-0"
+  },
+  "dependencies": {
+    "werift": "^0.29.4"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "serve": "node src/cli.mjs serve",
+    "poc": "node scripts/poc-e2e.mjs",
+    "poc:phone": "node scripts/poc-phone-vla.mjs"
+  },
+  "files": [
+    "src",
+    "cordis.patch.yml",
+    "README.md",
+    "docs"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "Skydive·DS 协议桥",
+      "en": "Skydive·DS Bridge"
+    },
+    "icon": "phone",
+    "contributes": {
+      "composer.actions": [
+        {
+          "id": "show",
+          "label": {
+            "zh": "Skydive·DS",
+            "en": "Skydive·DS"
+          },
+          "icon": "panel",
+          "effect": {
+            "type": "open",
+            "page": "panel:skydive-bridge"
+          }
+        }
+      ],
+      "composer.strip": [
+        {
+          "id": "abort",
+          "icon": "stop",
+          "text": {
+            "zh": "VLA · 急停",
+            "en": "VLA · STOP"
+          }
+        }
+      ],
+      "panels": [
+        {
+          "id": "skydive-bridge",
+          "title": {
+            "zh": "Skydive·DS 状态",
+            "en": "Skydive·DS Bridge"
+          },
+          "icon": "phone",
+          "placement": [
+            "session.tab",
+            "chat.panel"
+          ]
+        }
+      ]
+    }
+  }
+}
