@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
 export const SYSTEM_PROMPT = [
   'You are an Android phone visual controller bridging DeepSeek V4.1 Flash to the Skydive real-time protocol.',
   'You receive a single screenshot of the phone screen plus the user goal and compact prior turn history.',
@@ -109,12 +113,156 @@ export function resolveHostRoute(ctx, config) {
   }
 }
 
+function normalizeCredentialValue(value) {
+  return typeof value === 'string' && value.trim() && !/[\x00-\x20\x7f-\uffff]/.test(value)
+    ? value
+    : undefined
+}
+
+function defaultChatCompletionsUrl(baseUrl) {
+  return `${String(baseUrl || 'https://api.deepseek.com/v1').replace(/\/+$/, '')}/chat/completions`
+}
+
+function resolveCandidateEndpoint(baseUrl, candidateEndpoint) {
+  if (typeof candidateEndpoint === 'string' && candidateEndpoint.trim()) {
+    const raw = candidateEndpoint.trim()
+    if (/\/chat\/completions\/?$/i.test(raw)) return raw
+    return `${raw.replace(/\/+$/, '')}/v1/chat/completions`
+  }
+  return defaultChatCompletionsUrl(baseUrl)
+}
+
+/**
+ * Resolve DeepSeek auth directly from dsh-Go host services (matching dsh-go-bridge/lib/speech.js).
+ */
+export async function resolveDshDeepSeekCredential(ctx, baseUrl, signal, apiKeyEnv = 'DEEPSEEK_API_KEY') {
+  if (!ctx?.get) return null
+  const auth = ctx.get('deepseekAuth')
+  const account = ctx.get('deepseekAccount')
+  const credsStore = ctx.get('credentials')
+
+  if (auth && typeof auth.candidates === 'function') {
+    for (const kind of ['account', 'api-key']) {
+      if (signal?.aborted) throw signal.reason || new Error('aborted')
+      let candidates = []
+      try {
+        candidates = auth.candidates({
+          consumer: 'dsh-go-bridge',
+          accepts: [kind],
+          billing: kind,
+          destination: { path: '/v1/chat/completions' },
+        }) || []
+      } catch {
+        continue
+      }
+      const candidate = Array.isArray(candidates) ? candidates[0] : null
+      if (!candidate || 'unresolved' in candidate) continue
+      if (kind === 'api-key') {
+        try {
+          const hit = await credsStore?.resolve?.(apiKeyEnv)
+          const key = normalizeCredentialValue(hit?.value)
+          if (key) {
+            return {
+              kind: 'api-key',
+              endpoint: resolveCandidateEndpoint(baseUrl, candidate.endpoint),
+              headers: { authorization: `Bearer ${key}` },
+            }
+          }
+        } catch {
+          if (signal?.aborted) throw signal.reason || new Error('aborted')
+        }
+        continue
+      }
+      try {
+        const authorization = await candidate.resolve?.(signal)
+        const rawHeaders = authorization?.credentialHeaders ?? authorization?.headers
+        if (rawHeaders && typeof rawHeaders === 'object') {
+          return {
+            kind: 'account',
+            endpoint: resolveCandidateEndpoint(baseUrl, authorization.endpoint || candidate.endpoint),
+            headers: { ...rawHeaders },
+          }
+        }
+      } catch {
+        if (signal?.aborted) throw signal.reason || new Error('aborted')
+      }
+    }
+  }
+
+  if (account && typeof account.resolveToken === 'function') {
+    try {
+      const origin = account.inferenceOrigin || 'https://api.deepseek.com'
+      const endpoint = `${String(origin).replace(/\/+$/, '')}/v1/chat/completions`
+      const token = normalizeCredentialValue(await account.resolveToken(endpoint))
+      if (token) {
+        return {
+          kind: 'account',
+          endpoint,
+          headers: { 'x-dsh-auth-token': token },
+        }
+      }
+    } catch {
+      if (signal?.aborted) throw signal.reason || new Error('aborted')
+    }
+  }
+
+  if (credsStore && typeof credsStore.resolve === 'function') {
+    try {
+      const hit = await credsStore.resolve(apiKeyEnv)
+      const key = normalizeCredentialValue(hit?.value)
+      if (key) {
+        return {
+          kind: 'api-key',
+          endpoint: defaultChatCompletionsUrl(baseUrl),
+          headers: { authorization: `Bearer ${key}` },
+        }
+      }
+    } catch {
+      if (signal?.aborted) throw signal.reason || new Error('aborted')
+    }
+  }
+
+  return null
+}
+
+/**
+ * Standalone CLI fallback only (used strictly when ctx == null).
+ */
+export function readLocalDshCredentialsKey(envName = 'DEEPSEEK_API_KEY') {
+  try {
+    const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+    const credPath = path.join(dshHome, '.credentials.yaml')
+    const text = readFileSync(credPath, 'utf8')
+    const re = new RegExp(`^\\s*${envName}\\s*:\\s*['"]?([^'"\\s#]+)['"]?`, 'm')
+    const m = text.match(re)
+    return normalizeCredentialValue(m?.[1]) || ''
+  } catch {
+    return ''
+  }
+}
+
 export class DeepSeekBrain {
   constructor({ ctx = null, config, modelFn = null, fetchImpl = globalThis.fetch } = {}) {
     this.ctx = ctx
     this.config = config
     this.modelFn = modelFn
     this.fetchImpl = fetchImpl
+  }
+
+  _hasDshDeepSeekServices() {
+    if (!this.ctx?.get) return false
+    try {
+      const auth = this.ctx.get('deepseekAuth')
+      const account = this.ctx.get('deepseekAccount')
+      const creds = this.ctx.get('credentials')
+      return Boolean(
+        (auth && typeof auth.candidates === 'function')
+        || (account && typeof account.resolveToken === 'function')
+        || (creds && typeof creds.resolve === 'function'),
+      )
+    } catch {
+      return false
+    }
   }
 
   selectChannel() {
@@ -134,10 +282,8 @@ export class DeepSeekBrain {
         model: this.config.model,
       }
     }
-    // auto: prefer host inside DSH when no explicit API key override; otherwise openai-compatible
-    if (hostRoute && !hasOpenAiKey) {
-      return { channel: 'host', route: hostRoute, model: `${hostRoute.provider}:${hostRoute.model}` }
-    }
+    // auto priority:
+    // 1. Explicit API key override
     if (hasOpenAiKey) {
       return {
         channel: 'openai-compatible',
@@ -146,10 +292,69 @@ export class DeepSeekBrain {
         model: this.config.model,
       }
     }
+    // 2. dsh-Go host DeepSeek auth / credentials store (for multimodal Vision API reuse)
+    if (this._hasDshDeepSeekServices()) {
+      return {
+        channel: 'dsh-deepseek-vision',
+        baseUrl: this.config.apiBaseUrl,
+        model: this.config.model,
+        fallbackHostRoute: hostRoute,
+      }
+    }
+    // 3. Generic host LLM channel (backward compatible with host-only setups/tests)
     if (hostRoute) {
       return { channel: 'host', route: hostRoute, model: `${hostRoute.provider}:${hostRoute.model}` }
     }
-    throw new Error('No DeepSeek model route available: attach inside DSH host or set apiKey / DEEPSEEK_API_KEY')
+    // 4. Standalone CLI fallback ONLY when no ctx was provided
+    if (this.ctx == null) {
+      const localKey = readLocalDshCredentialsKey('DEEPSEEK_API_KEY')
+      if (localKey) {
+        return {
+          channel: 'openai-compatible',
+          baseUrl: this.config.apiBaseUrl,
+          apiKey: localKey,
+          model: this.config.model,
+        }
+      }
+    }
+    throw new Error('No DeepSeek credentials found: sign in to DeepSeek or set DEEPSEEK_API_KEY')
+  }
+
+  async #dispatchWithSelected(selected, userText, frame, signal, { systemPrompt, mimeType }) {
+    if (selected.channel === 'dsh-deepseek-vision') {
+      const cred = await resolveDshDeepSeekCredential(this.ctx, selected.baseUrl, signal)
+      if (cred) {
+        const text = await this.#callOpenAiCompatible(
+          {
+            baseUrl: selected.baseUrl,
+            endpoint: cred.endpoint,
+            headers: cred.headers,
+            model: selected.model,
+          },
+          userText,
+          frame,
+          signal,
+          { systemPrompt, mimeType },
+        )
+        return { text, warnings: [], channel: 'dsh-deepseek-vision', model: selected.model }
+      }
+      if (selected.fallbackHostRoute) {
+        const out = await this.#callHost(selected.fallbackHostRoute, userText, frame, signal, { systemPrompt, mimeType })
+        return {
+          text: out.text,
+          warnings: out.warnings,
+          channel: 'host',
+          model: `${selected.fallbackHostRoute.provider}:${selected.fallbackHostRoute.model}`,
+        }
+      }
+      throw new Error('No DeepSeek credentials found: sign in to DeepSeek or set DEEPSEEK_API_KEY')
+    }
+    if (selected.channel === 'host') {
+      const out = await this.#callHost(selected.route, userText, frame, signal, { systemPrompt, mimeType })
+      return { text: out.text, warnings: out.warnings, channel: 'host', model: selected.model }
+    }
+    const text = await this.#callOpenAiCompatible(selected, userText, frame, signal, { systemPrompt, mimeType })
+    return { text, warnings: [], channel: selected.channel, model: selected.model }
   }
 
   async planTurn({ goal, frame, turn = 1, history = [], signal } = {}) {
@@ -178,19 +383,18 @@ export class DeepSeekBrain {
       }
     }
 
-    if (selected.channel === 'host') {
-      const out = await this.#callHost(selected.route, userText, frame, signal, { systemPrompt: SYSTEM_PROMPT, mimeType: 'image/jpeg' })
-      rawText = out.text
-      warnings = out.warnings
-    } else {
-      rawText = await this.#callOpenAiCompatible(selected, userText, frame, signal, { systemPrompt: SYSTEM_PROMPT, mimeType: 'image/jpeg' })
-    }
+    const dispatched = await this.#dispatchWithSelected(selected, userText, frame, signal, {
+      systemPrompt: SYSTEM_PROMPT,
+      mimeType: 'image/jpeg',
+    })
+    rawText = dispatched.text
+    warnings = dispatched.warnings
 
     const plan = normalizePlan(rawText, this.config.maxActionsPerTurn)
     return {
       ...plan,
-      channel: selected.channel,
-      model: selected.model,
+      channel: dispatched.channel,
+      model: dispatched.model,
       latencyMs: Math.round((performance.now() - startedAt) * 100) / 100,
       warnings,
     }
@@ -267,25 +471,18 @@ export class DeepSeekBrain {
       }
     }
 
-    if (selected.channel === 'host') {
-      const out = await this.#callHost(selected.route, userText, frame, signal, {
-        systemPrompt: PHONE_VLA_SYSTEM_PROMPT,
-        mimeType,
-      })
-      rawText = out.text
-      warnings = out.warnings
-    } else {
-      rawText = await this.#callOpenAiCompatible(selected, userText, frame, signal, {
-        systemPrompt: PHONE_VLA_SYSTEM_PROMPT,
-        mimeType,
-      })
-    }
+    const dispatched = await this.#dispatchWithSelected(selected, userText, frame, signal, {
+      systemPrompt: PHONE_VLA_SYSTEM_PROMPT,
+      mimeType,
+    })
+    rawText = dispatched.text
+    warnings = dispatched.warnings
 
     const plan = normalizePhonePlan(rawText, this.config.maxActionsPerTurn)
     return {
       ...plan,
-      channel: selected.channel,
-      model: selected.model,
+      channel: dispatched.channel,
+      model: dispatched.model,
       latencyMs: Math.round((performance.now() - startedAt) * 100) / 100,
       warnings,
     }
@@ -346,10 +543,11 @@ export class DeepSeekBrain {
         ]
       : userText
 
-    const headers = { 'content-type': 'application/json' }
-    if (selected.apiKey) headers.authorization = `Bearer ${selected.apiKey}`
+    const headers = { 'content-type': 'application/json', ...(selected.headers || {}) }
+    if (!selected.headers && selected.apiKey) headers.authorization = `Bearer ${selected.apiKey}`
+    const endpoint = selected.endpoint || `${selected.baseUrl}/chat/completions`
 
-    const res = await this.fetchImpl(`${selected.baseUrl}/chat/completions`, {
+    const res = await this.fetchImpl(endpoint, {
       method: 'POST',
       headers,
       body: JSON.stringify({

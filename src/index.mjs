@@ -32,7 +32,13 @@ export function apply(ctx, input = {}) {
   bridge.phoneController = phoneController
 
   if (value.autoStart) {
-    bridge.start().catch(() => {})
+    bridge.start()
+      .then(st => {
+        ctx.logger?.info?.('dsh-plugin-skydive-deepseek: bridge listening at %s', st.sdUrl)
+      })
+      .catch(err => {
+        ctx.logger?.warn?.('dsh-plugin-skydive-deepseek: bridge autoStart failed: %s', err?.message || String(err))
+      })
   }
   ctx.effect(() => () => {
     phoneController.dispose()
@@ -175,6 +181,16 @@ export function apply(ctx, input = {}) {
   for (const def of toolDefs) {
     ctx.effect(() => ctx.tools.register(def))
   }
-  ctx.inject?.(['dshGo'], native => attachUi(native, { bridge, phoneController }))
+  try {
+    ctx.inject?.(['dshGo'], native => {
+      try {
+        attachUi(native, { bridge, phoneController })
+      } catch (err) {
+        ctx.logger?.warn?.('dsh-plugin-skydive-deepseek: UI attach failed: %s', err?.message || String(err))
+      }
+    })
+  } catch (err) {
+    ctx.logger?.warn?.('dsh-plugin-skydive-deepseek: dshGo inject failed: %s', err?.message || String(err))
+  }
   return bridge
 }

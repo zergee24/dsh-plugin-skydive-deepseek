@@ -83,3 +83,108 @@ test('DeepSeekBrain openai-compatible channel sends base64 image_url and parses 
     await new Promise(resolve => server.close(resolve))
   }
 })
+
+test('DeepSeekBrain reuses dsh-Go deepseekAuth account credentials and endpoint', async () => {
+  let received = null
+  const fetchImpl = async (url, init) => {
+    received = { url, headers: init.headers, body: JSON.parse(init.body) }
+    return {
+      ok: true,
+      async json() {
+        return {
+          choices: [{ message: { content: '{"thought":"ok","actions":[{"type":"click","x":500,"y":300}],"continue":false}' } }],
+        }
+      },
+    }
+  }
+  const ctx = {
+    get(name) {
+      if (name === 'deepseekAuth') {
+        return {
+          candidates(req) {
+            if (req.accepts.includes('account')) {
+              return [{
+                endpoint: 'https://api.deepseek.com',
+                async resolve() {
+                  return { credentialHeaders: { 'x-dsh-auth-token': 'tok-account-123' } }
+                },
+              }]
+            }
+            return []
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  const { value } = validateConfig({ channel: 'auto', apiKey: '' })
+  const brain = new DeepSeekBrain({ ctx, config: value, fetchImpl })
+  assert.equal(brain.selectChannel().channel, 'dsh-deepseek-vision')
+  const plan = await brain.planTurn({ goal: '打开 Wi-Fi', frame: sampleFrame, turn: 1 })
+  assert.equal(plan.channel, 'dsh-deepseek-vision')
+  assert.equal(received.url, 'https://api.deepseek.com/v1/chat/completions')
+  assert.equal(received.headers['x-dsh-auth-token'], 'tok-account-123')
+  assert.ok(received.body.messages[1].content[1].image_url.url.startsWith('data:image/jpeg;base64,'))
+})
+
+test('DeepSeekBrain reuses dsh-Go credentials store DEEPSEEK_API_KEY', async () => {
+  let received = null
+  const fetchImpl = async (url, init) => {
+    received = { url, headers: init.headers }
+    return {
+      ok: true,
+      async json() {
+        return {
+          choices: [{ message: { content: '{"thought":"ok","actions":[{"type":"done","summary":"done"}],"continue":false}' } }],
+        }
+      },
+    }
+  }
+  const ctx = {
+    get(name) {
+      if (name === 'credentials') {
+        return {
+          async resolve(envName) {
+            return envName === 'DEEPSEEK_API_KEY' ? { value: 'sk-from-dsh-store' } : null
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  const { value } = validateConfig({ channel: 'auto', apiKey: '' })
+  const brain = new DeepSeekBrain({ ctx, config: value, fetchImpl })
+  const plan = await brain.planPhoneTurn({ goal: 'done', observation: { screenId: 's1', elements: [] }, turn: 1 })
+  assert.equal(plan.channel, 'dsh-deepseek-vision')
+  assert.equal(received.headers.authorization, 'Bearer sk-from-dsh-store')
+})
+
+test('DeepSeekBrain falls back to host LLM when credentials store resolves empty', async () => {
+  let hostCalls = 0
+  const ctx = {
+    get(name) {
+      if (name === 'credentials') return { async resolve() { return null } }
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-flash' }) }
+      if (name === 'llm') {
+        return {
+          async prepareCall() {
+            return {
+              config: {},
+              async *stream() {
+                hostCalls += 1
+                yield { type: 'text-delta', text: '{"thought":"host","actions":[{"type":"tap_text","text":"WLAN"}],"continue":false}' }
+              },
+            }
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  const { value } = validateConfig({ channel: 'auto', apiKey: '' })
+  const brain = new DeepSeekBrain({ ctx, config: value })
+  const plan = await brain.planTurn({ goal: '打开 WLAN', frame: sampleFrame, turn: 1 })
+  assert.equal(hostCalls, 1)
+  assert.equal(plan.channel, 'host')
+  assert.equal(plan.actions[0].type, 'tap_text')
+})

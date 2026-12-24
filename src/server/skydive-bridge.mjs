@@ -69,19 +69,30 @@ function sendJson(res, statusCode, payload) {
   res.end(body)
 }
 
-function waitForIceGathering(pc, timeoutMs = 2500) {
+function waitForIceGathering(pc, timeoutMs = 2500, candidateSettleMs = 150) {
   if (pc.iceGatheringState === 'complete') return Promise.resolve()
+  if (pc.localDescription?.sdp?.includes('\na=candidate:') || pc.localDescription?.sdp?.startsWith('a=candidate:')) {
+    return new Promise(resolve => setTimeout(resolve, Math.min(candidateSettleMs, timeoutMs)))
+  }
   return new Promise(resolve => {
     let done = false
+    let settleTimer = null
     const finish = () => {
       if (done) return
       done = true
       clearTimeout(timer)
+      if (settleTimer) clearTimeout(settleTimer)
       resolve()
     }
     const timer = setTimeout(finish, timeoutMs)
-    pc.iceGatheringStateChange.subscribe(state => {
+    pc.iceGatheringStateChange?.subscribe?.(state => {
       if (state === 'complete') finish()
+    })
+    // Once at least one local candidate arrives, settle quickly instead of waiting the full timeout.
+    pc.onIceCandidate?.subscribe?.(candidate => {
+      if (!done && candidate && !settleTimer) {
+        settleTimer = setTimeout(finish, Math.min(candidateSettleMs, timeoutMs))
+      }
     })
   })
 }

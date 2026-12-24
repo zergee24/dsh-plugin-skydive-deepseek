@@ -3,8 +3,10 @@ import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 let cachedFfmpegPath
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url))
 
 export function resolveFfmpegPath(explicit = '') {
   if (explicit && existsSync(explicit)) return explicit
@@ -12,9 +14,12 @@ export function resolveFfmpegPath(explicit = '') {
 
   const candidates = [
     process.env.FFMPEG_PATH,
+    // Bundled paths inside dsh-Go rootfs (works in both PRoot and Direct Launch mode)
+    path.resolve(MODULE_DIR, '../../../../usr/local/bin/ffmpeg'),
+    path.resolve(MODULE_DIR, '../../bin/ffmpeg'),
     path.join(os.homedir(), '.local/bin/ffmpeg'),
-    '/opt/homebrew/bin/ffmpeg',
     '/usr/local/bin/ffmpeg',
+    '/opt/homebrew/bin/ffmpeg',
     '/usr/bin/ffmpeg',
   ].filter(Boolean)
 

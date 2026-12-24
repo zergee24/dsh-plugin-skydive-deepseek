@@ -175,19 +175,29 @@ function evaluateGrounding(batches) {
   }
 }
 
-function waitForIceComplete(pc, timeoutMs = 2500) {
+function waitForIceComplete(pc, timeoutMs = 2500, candidateSettleMs = 150) {
   if (pc.iceGatheringState === 'complete') return Promise.resolve()
+  if (pc.localDescription?.sdp?.includes('\na=candidate:') || pc.localDescription?.sdp?.startsWith('a=candidate:')) {
+    return new Promise(resolve => setTimeout(resolve, Math.min(candidateSettleMs, timeoutMs)))
+  }
   return new Promise(resolve => {
     let done = false
+    let settleTimer = null
     const finish = () => {
       if (done) return
       done = true
       clearTimeout(timer)
+      if (settleTimer) clearTimeout(settleTimer)
       resolve()
     }
     const timer = setTimeout(finish, timeoutMs)
-    pc.iceGatheringStateChange.subscribe(s => {
+    pc.iceGatheringStateChange?.subscribe?.(s => {
       if (s === 'complete') finish()
+    })
+    pc.onIceCandidate?.subscribe?.(candidate => {
+      if (!done && candidate && !settleTimer) {
+        settleTimer = setTimeout(finish, Math.min(candidateSettleMs, timeoutMs))
+      }
     })
   })
 }
