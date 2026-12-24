@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { apply } from '../src/index.mjs'
+
+const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 
 test('Plugin lifecycle registers all 8 tools, starts/stops bridge cleanly, and exposes panel + abort strip', async () => {
   const registered = new Map()
@@ -61,9 +64,13 @@ test('Plugin lifecycle registers all 8 tools, starts/stops bridge cleanly, and e
     assert.equal(panelSpec.id, 'skydive-bridge')
     assert.equal(stripSpec.id, 'abort')
     assert.equal(typeof stripSpec.spec, 'function')
+    const stripManifest = pkg.dshGo.contributes['composer.strip'][0]
+    assert.equal(stripManifest.id, 'abort')
+    assert.equal(stripManifest.icon, 'stop')
+    assert.equal('text' in stripManifest, false, 'composer.strip[0] must not define static fallback text')
     const stripEmissions = []
     const stripDispose = stripSpec.spec({ sessionId: 'sess-a' }, value => stripEmissions.push(value))
-    assert.equal(stripEmissions.at(-1), null)
+    assert.deepEqual(stripEmissions.at(-1), { text: '' })
     if (typeof stripDispose === 'function') stripDispose()
 
     const pStatus = await registered.get('phone_vla_status').execute({}, { agent: { id: 'sess-a' } })

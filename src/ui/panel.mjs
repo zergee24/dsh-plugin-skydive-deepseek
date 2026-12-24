@@ -191,7 +191,7 @@ export function attachUi(ctx, { bridge, phoneController = null }) {
         const render = () => {
           const act = phoneController.status().active
           if (!act) {
-            emit(null)
+            emit({ text: '' })
             return
           }
           const modeLabel = MODE_LABELS[act.mode] || act.mode

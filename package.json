@@ -59,11 +59,7 @@
       "composer.strip": [
         {
           "id": "abort",
-          "icon": "stop",
-          "text": {
-            "zh": "VLA · 急停",
-            "en": "VLA · STOP"
-          }
+          "icon": "stop"
         }
       ],
       "panels": [
