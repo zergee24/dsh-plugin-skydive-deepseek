@@ -95,6 +95,8 @@ test('Plugin lifecycle registers all 8 tools, starts/stops bridge cleanly, and e
     assert.equal(st0.escalations, 0)
     assert.equal(st0.stagnations, 0)
     assert.equal(st0.compactions, 0)
+    assert.equal(st0.framesDropped, 0)
+    assert.equal(st0.framesCoalesced, 0)
     assert.equal('apiTransport' in st0, true)
     assert.equal('avgDecodeMs' in st0, true)
 

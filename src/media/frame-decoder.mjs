@@ -370,21 +370,31 @@ const MAX_STDOUT_BUFFER_BYTES = 4 * 1024 * 1024
 const RESTART_BACKOFF_MS = [150, 500, 1500, 1500, 1500]
 const MAX_RESTARTS = 5
 const KEYFRAME_REQUEST_COOLDOWN_MS = 500
+const DEFAULT_MAX_IN_FLIGHT = 3
+const DEFAULT_MAX_STDIN_BYTES = 65536
 
 export class PersistentH264Decoder {
   #ffmpegPath
   #maxWidth
   #quality
+  #maxInFlight
+  #maxStdinBytes
   #onFrame
   #onError
   #onNeedKeyframe
   #proc = null
   #closed = false
   #synced = false
+  #sheddingUntilKeyframe = false
+  #inFlight = 0
   #stdoutBuf = Buffer.alloc(0)
   #pushTimes = []
   #lastPushAt = 0
+  #lastOutputAt = 0
   #framesDecoded = 0
+  #framesDropped = 0
+  #framesCoalesced = 0
+  #timingSamples = 0
   #restarts = 0
   #lastDecodeMs = 0
   #totalDecodeMs = 0
@@ -395,6 +405,8 @@ export class PersistentH264Decoder {
     ffmpegPath = '',
     maxWidth = 1056,
     quality = 5,
+    maxInFlight = DEFAULT_MAX_IN_FLIGHT,
+    maxStdinBytes = DEFAULT_MAX_STDIN_BYTES,
     onFrame = null,
     onError = null,
     onNeedKeyframe = null,
@@ -402,6 +414,8 @@ export class PersistentH264Decoder {
     this.#ffmpegPath = ffmpegPath
     this.#maxWidth = Number.isInteger(maxWidth) && maxWidth > 0 ? maxWidth : 0
     this.#quality = Math.max(2, Math.min(31, Math.round(Number(quality) || 5)))
+    this.#maxInFlight = Number.isInteger(maxInFlight) && maxInFlight >= 1 ? maxInFlight : DEFAULT_MAX_IN_FLIGHT
+    this.#maxStdinBytes = Number.isInteger(maxStdinBytes) && maxStdinBytes > 0 ? maxStdinBytes : DEFAULT_MAX_STDIN_BYTES
     this.#onFrame = onFrame
     this.#onError = onError
     this.#onNeedKeyframe = onNeedKeyframe
@@ -415,13 +429,24 @@ export class PersistentH264Decoder {
     return {
       mode: 'stream',
       framesDecoded: this.#framesDecoded,
+      framesDropped: this.#framesDropped,
+      framesCoalesced: this.#framesCoalesced,
+      inFlight: this.#inFlight,
       restarts: this.#restarts,
       lastDecodeMs: this.#lastDecodeMs,
-      avgDecodeMs: this.#framesDecoded > 0
-        ? Math.round((this.#totalDecodeMs / this.#framesDecoded) * 100) / 100
+      avgDecodeMs: this.#timingSamples > 0
+        ? Math.round((this.#totalDecodeMs / this.#timingSamples) * 100) / 100
         : 0,
       running: Boolean(this.#proc && !this.#closed && this.#proc.exitCode === null && !this.#proc.killed),
     }
+  }
+
+  #resetStreamState() {
+    this.#stdoutBuf = Buffer.alloc(0)
+    this.#pushTimes = []
+    this.#inFlight = 0
+    this.#sheddingUntilKeyframe = false
+    this.#lastOutputAt = 0
   }
 
   #requestKeyframe(force = false) {
@@ -437,8 +462,8 @@ export class PersistentH264Decoder {
   }
 
   #buildArgs() {
-    // Use low_delay + probesize=32 + analyzeduration=0 + threads=1 WITHOUT -fflags nobuffer:
-    // ffmpeg's nobuffer flag drops the initial IDR packet during stream probing,
+    // Use low_delay + probesize=32 + analyzeduration=0 + slice threading (zero frame-reorder delay)
+    // WITHOUT -fflags nobuffer: nobuffer drops the initial IDR packet during stream probing,
     // which breaks subsequent P-frame references until the next IDR arrives.
     return [
       '-hide_banner',
@@ -450,13 +475,15 @@ export class PersistentH264Decoder {
       '32',
       '-analyzeduration',
       '0',
+      '-thread_type',
+      'slice',
       '-threads',
-      '1',
+      '2',
       '-f',
       'h264',
       '-i',
       'pipe:0',
-      ...(this.#maxWidth > 0 ? ['-vf', `scale='min(${this.#maxWidth},iw)':-2`] : []),
+      ...(this.#maxWidth > 0 ? ['-vf', `scale='min(${this.#maxWidth},iw)':-2:flags=fast_bilinear`] : []),
       '-f',
       'image2pipe',
       '-vcodec',
@@ -477,8 +504,7 @@ export class PersistentH264Decoder {
 
     const proc = spawn(bin, this.#buildArgs(), { stdio: ['pipe', 'pipe', 'pipe'] })
     this.#proc = proc
-    this.#stdoutBuf = Buffer.alloc(0)
-    this.#pushTimes = []
+    this.#resetStreamState()
     const errChunks = []
 
     proc.stdout.on('data', chunk => {
@@ -502,8 +528,7 @@ export class PersistentH264Decoder {
       if (this.#proc === proc) {
         this.#proc = null
       }
-      this.#stdoutBuf = Buffer.alloc(0)
-      this.#pushTimes = []
+      this.#resetStreamState()
       if (this.#closed) return
 
       this.#synced = false
@@ -541,6 +566,7 @@ export class PersistentH264Decoder {
 
   #handleStdoutChunk(chunk) {
     this.#stdoutBuf = this.#stdoutBuf.length === 0 ? chunk : Buffer.concat([this.#stdoutBuf, chunk])
+    const completed = []
 
     while (this.#stdoutBuf.length > 0) {
       const soi = this.#stdoutBuf.indexOf(JPEG_SOI)
@@ -559,9 +585,20 @@ export class PersistentH264Decoder {
         break
       }
       const end = eoi + 2
-      const jpeg = Buffer.from(this.#stdoutBuf.subarray(0, end))
+      completed.push(Buffer.from(this.#stdoutBuf.subarray(0, end)))
       this.#stdoutBuf = this.#stdoutBuf.subarray(end)
-      this.#emitDecodedJpeg(jpeg)
+    }
+
+    if (completed.length > 0) {
+      this.#lastOutputAt = performance.now()
+      // Coalesce burst chunks: account for all earlier frames, but only parse & emit the newest JPEG.
+      for (let i = 0; i < completed.length - 1; i += 1) {
+        if (this.#pushTimes.length > 0) this.#pushTimes.shift()
+        this.#inFlight = Math.max(0, this.#inFlight - 1)
+        this.#framesDecoded += 1
+        this.#framesCoalesced += 1
+      }
+      this.#emitDecodedJpeg(completed[completed.length - 1])
     }
 
     if (this.#stdoutBuf.length > MAX_STDOUT_BUFFER_BYTES) {
@@ -572,23 +609,36 @@ export class PersistentH264Decoder {
   }
 
   #emitDecodedJpeg(jpeg) {
+    const pushedAt = this.#pushTimes.length > 0 ? this.#pushTimes.shift() : this.#lastPushAt
+    this.#inFlight = Math.max(0, this.#inFlight - 1)
+    this.#framesDecoded += 1
     try {
       const { width, height } = readJpegDimensions(jpeg)
       const fingerprint = computeFrameFingerprint(jpeg)
-      const pushedAt = this.#pushTimes.length > 0 ? this.#pushTimes.shift() : this.#lastPushAt
       const decodeMs = pushedAt > 0 ? Math.max(0, Math.round((performance.now() - pushedAt) * 100) / 100) : 0
-      this.#framesDecoded += 1
       this.#lastDecodeMs = decodeMs
       this.#totalDecodeMs += decodeMs
-      this.#onFrame?.({
+      this.#timingSamples += 1
+      const frame = {
         jpeg,
-        base64: jpeg.toString('base64'),
         width,
         height,
         decodeMs,
         hash: fingerprint.sha16,
         fingerprint,
+      }
+      let cachedBase64 = null
+      Object.defineProperty(frame, 'base64', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          if (cachedBase64 === null) {
+            cachedBase64 = jpeg.toString('base64')
+          }
+          return cachedBase64
+        },
       })
+      this.#onFrame?.(frame)
     } catch (err) {
       this.#onError?.(err)
     }
@@ -598,9 +648,10 @@ export class PersistentH264Decoder {
     if (this.#closed) return false
     const input = Buffer.isBuffer(annexB) ? annexB : Buffer.from(annexB || [])
     if (input.length === 0) return false
+    const isCleanIdr = Boolean(isKeyframe && hasSps && hasPps)
 
     if (!this.#synced) {
-      if (!(isKeyframe && hasSps && hasPps)) {
+      if (!isCleanIdr) {
         this.#requestKeyframe(false)
         return false
       }
@@ -612,30 +663,55 @@ export class PersistentH264Decoder {
         return false
       }
       this.#synced = true
+      this.#sheddingUntilKeyframe = false
     }
 
     if (!this.#proc || !this.#proc.stdin || this.#proc.stdin.destroyed || this.#proc.stdin.writableEnded) {
       this.#synced = false
+      this.#sheddingUntilKeyframe = false
       this.#requestKeyframe(false)
       return false
     }
 
+    const stdinBytes = this.#proc.stdin.writableLength || 0
     const now = performance.now()
-    this.#lastPushAt = now
-    if (this.#pushTimes.length < 64) {
-      this.#pushTimes.push(now)
-    } else {
-      this.#pushTimes.shift()
-      this.#pushTimes.push(now)
+    const parserStale = this.#inFlight > 0
+      && stdinBytes === 0
+      && now - (this.#lastOutputAt || this.#lastPushAt) > 1000
+    if (parserStale) {
+      // ffmpeg likely dropped a corrupt/incomplete AU without emitting a JPEG; reclaim wedged slots.
+      this.#inFlight = 0
+      this.#pushTimes = []
+    }
+    if (this.#sheddingUntilKeyframe) {
+      if (isCleanIdr && this.#inFlight <= this.#maxInFlight && stdinBytes <= this.#maxStdinBytes) {
+        this.#sheddingUntilKeyframe = false
+      } else {
+        this.#framesDropped += 1
+        this.#requestKeyframe(false)
+        return false
+      }
+    } else if (this.#inFlight >= this.#maxInFlight || stdinBytes > this.#maxStdinBytes) {
+      const allowFreshIdr = isCleanIdr && stdinBytes <= this.#maxStdinBytes && this.#inFlight < this.#maxInFlight + 2
+      if (!allowFreshIdr) {
+        this.#sheddingUntilKeyframe = true
+        this.#framesDropped += 1
+        this.#requestKeyframe(false)
+        return false
+      }
     }
 
     try {
       const payload = Buffer.concat([input, H264_AUD])
       this.#proc.stdin.write(payload)
+      this.#lastPushAt = now
+      this.#pushTimes.push(now)
+      this.#inFlight += 1
       return true
     } catch (err) {
       if (err?.code === 'EPIPE' || err?.code === 'ERR_STREAM_DESTROYED') {
         this.#synced = false
+        this.#sheddingUntilKeyframe = false
         this.#requestKeyframe(false)
         return false
       }
@@ -652,8 +728,7 @@ export class PersistentH264Decoder {
       clearTimeout(this.#restartTimer)
       this.#restartTimer = null
     }
-    this.#stdoutBuf = Buffer.alloc(0)
-    this.#pushTimes = []
+    this.#resetStreamState()
     const proc = this.#proc
     this.#proc = null
     if (proc) {

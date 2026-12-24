@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 import { FrameStore, PersistentH264Decoder, readJpegDimensions, resolveFfmpegPath } from '../src/media/frame-decoder.mjs'
 import { compareFingerprints, computeFrameFingerprint, StagnationTracker } from '../src/media/frame-diff.mjs'
@@ -382,11 +385,13 @@ test('PersistentH264Decoder decodes IDR followed by P-frames continuously withou
     ffmpegPath,
     maxWidth: 320,
     quality: 5,
+    maxInFlight: 3,
     onFrame: frame => frames.push(frame),
     onError: err => errors.push(err),
   })
 
   try {
+    // Pace like a real WebRTC stream (~33fps) so inFlight stays below maxInFlight.
     for (const unit of units) {
       const accepted = decoder.pushAccessUnit(unit.annexB, {
         isKeyframe: unit.isKeyframe,
@@ -394,6 +399,7 @@ test('PersistentH264Decoder decodes IDR followed by P-frames continuously withou
         hasPps: unit.hasPps,
       })
       assert.equal(accepted, true)
+      await new Promise(resolve => setTimeout(resolve, 35))
     }
     await waitFor(() => frames.length >= 3, 5000)
     assert.equal(errors.length, 0, `unexpected errors: ${errors.map(e => e.message).join('; ')}`)
@@ -401,10 +407,186 @@ test('PersistentH264Decoder decodes IDR followed by P-frames continuously withou
     assert.equal(frames[0].height, 240)
     assert.equal(frames[1].width, 320)
     assert.equal(frames[1].height, 240)
+    assert.equal(decoder.stats.framesDropped, 0)
+    assert.ok(decoder.stats.inFlight <= 3)
+
+    // Verify lazy base64 getter is enumerable and caches its result
+    const desc = Object.getOwnPropertyDescriptor(frames[0], 'base64')
+    assert.equal(typeof desc?.get, 'function')
+    assert.equal(desc?.enumerable, true)
+    const b64First = frames[0].base64
+    const b64Second = frames[0].base64
+    assert.equal(b64First, frames[0].jpeg.toString('base64'))
+    assert.equal(b64First, b64Second)
+
     // Verify consecutive decoded frames from real video have valid distinct fingerprints
     const cmp = compareFingerprints(frames[0].fingerprint, frames[1].fingerprint)
     assert.equal(cmp.changed, true, `expected visual change between frames, got score=${cmp.score}`)
   } finally {
     decoder.close()
+  }
+})
+
+test('PersistentH264Decoder burst backpressure sheds to next clean IDR with bounded inFlight', async () => {
+  const ffmpegPath = resolveFfmpegPath()
+  assert.ok(ffmpegPath, 'ffmpeg must be available')
+
+  const annexB = generateIdrAndPFramesAnnexB({ width: 640, height: 480, frames: 5, ffmpegPath })
+  const units = splitAnnexBToUnits(annexB)
+  const idr = units[0]
+  const pFrames = units.slice(1)
+
+  const frames = []
+  const errors = []
+  let needKeyframeCalls = 0
+  const decoder = new PersistentH264Decoder({
+    ffmpegPath,
+    maxWidth: 320,
+    quality: 7,
+    maxInFlight: 3,
+    onFrame: frame => frames.push(frame),
+    onError: err => errors.push(err),
+    onNeedKeyframe: () => { needKeyframeCalls += 1 },
+  })
+
+  try {
+    // Push 25 rapid AUs synchronously: IDR + 24 P-frames
+    let accepted = 0
+    let dropped = 0
+    for (let i = 0; i < 25; i += 1) {
+      const unit = i === 0 ? idr : pFrames[(i - 1) % pFrames.length]
+      const ok = decoder.pushAccessUnit(unit.annexB, {
+        isKeyframe: unit.isKeyframe,
+        hasSps: unit.hasSps,
+        hasPps: unit.hasPps,
+      })
+      if (ok) accepted += 1
+      else dropped += 1
+    }
+    assert.equal(accepted, 3, `expected maxInFlight=3 accepted, got ${accepted}`)
+    assert.equal(dropped, 22)
+    assert.ok(decoder.stats.framesDropped >= 22)
+    assert.ok(decoder.stats.inFlight <= 3)
+    assert.ok(needKeyframeCalls >= 1, 'expected PLI keyframe request when shedding')
+
+    // Wait for initial burst to drain at least 1 decoded frame (parser may hold 1-2 frames in flight).
+    await waitFor(() => decoder.stats.inFlight <= 2 && frames.length >= 1, 5000)
+    const afterDrainDropped = decoder.stats.framesDropped
+    assert.equal(
+      decoder.pushAccessUnit(pFrames[0].annexB, { isKeyframe: false, hasSps: false, hasPps: false }),
+      false,
+    )
+    assert.equal(decoder.stats.framesDropped, afterDrainDropped + 1)
+
+    // Clean SPS+PPS+IDR resumes decoding immediately
+    const framesBeforeResume = frames.length
+    assert.equal(
+      decoder.pushAccessUnit(idr.annexB, { isKeyframe: true, hasSps: true, hasPps: true }),
+      true,
+    )
+    await new Promise(resolve => setTimeout(resolve, 35))
+    assert.equal(
+      decoder.pushAccessUnit(pFrames[0].annexB, { isKeyframe: false, hasSps: false, hasPps: false }),
+      true,
+    )
+    await new Promise(resolve => setTimeout(resolve, 35))
+    assert.equal(
+      decoder.pushAccessUnit(pFrames[1].annexB, { isKeyframe: false, hasSps: false, hasPps: false }),
+      true,
+    )
+    await waitFor(() => frames.length > framesBeforeResume, 5000)
+    assert.equal(errors.length, 0, `unexpected errors: ${errors.map(e => e.message).join('; ')}`)
+  } finally {
+    decoder.close()
+  }
+})
+
+function makeValidJpegWithDims(width, height, fillByte, size = 128) {
+  const buf = Buffer.alloc(size, fillByte)
+  // SOI
+  buf[0] = 0xff
+  buf[1] = 0xd8
+  // SOF0 marker (length 11: 1 precision + 2 height + 2 width + 1 components + 3 comp info)
+  buf[2] = 0xff
+  buf[3] = 0xc0
+  buf.writeUInt16BE(11, 4)
+  buf[6] = 8
+  buf.writeUInt16BE(height, 7)
+  buf.writeUInt16BE(width, 9)
+  buf[11] = 1
+  buf[12] = 1
+  buf[13] = 0x11
+  buf[14] = 0
+  // SOS marker
+  buf[15] = 0xff
+  buf[16] = 0xda
+  buf.writeUInt16BE(8, 17)
+  // EOI
+  buf[size - 2] = 0xff
+  buf[size - 1] = 0xd9
+  return buf
+}
+
+test('PersistentH264Decoder coalesces multi-JPEG stdout burst chunk and emits only newest frame with lazy base64', async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'skydive-coalesce-'))
+  const stubPath = path.join(tmpDir, 'fake-ffmpeg.mjs')
+  const j1 = makeValidJpegWithDims(100, 100, 0x11, 160)
+  const j2 = makeValidJpegWithDims(200, 200, 0x22, 180)
+  const j3 = makeValidJpegWithDims(320, 240, 0x33, 200)
+  const burstBase64 = Buffer.concat([j1, j2, j3]).toString('base64')
+
+  writeFileSync(
+    stubPath,
+    `#!/usr/bin/env node
+const burst = Buffer.from(${JSON.stringify(burstBase64)}, 'base64');
+let emitted = false;
+process.stdin.on('data', () => {
+  if (!emitted) {
+    emitted = true;
+    process.stdout.write(burst);
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+setInterval(() => {}, 1000);
+`,
+  )
+  chmodSync(stubPath, 0o755)
+
+  const frames = []
+  const decoder = new PersistentH264Decoder({
+    ffmpegPath: stubPath,
+    maxWidth: 320,
+    maxInFlight: 5,
+    onFrame: frame => frames.push(frame),
+  })
+
+  try {
+    const fakeAu = Buffer.from([0x00, 0x00, 0x00, 0x01, 0x65, 0x88])
+    assert.equal(decoder.pushAccessUnit(fakeAu, { isKeyframe: true, hasSps: true, hasPps: true }), true)
+    assert.equal(decoder.pushAccessUnit(fakeAu, { isKeyframe: false, hasSps: false, hasPps: false }), true)
+    assert.equal(decoder.pushAccessUnit(fakeAu, { isKeyframe: false, hasSps: false, hasPps: false }), true)
+
+    await waitFor(() => frames.length === 1, 3000)
+    await new Promise(resolve => setTimeout(resolve, 40))
+
+    assert.equal(frames.length, 1, 'expected only newest JPEG from burst chunk to trigger onFrame')
+    assert.equal(frames[0].width, 320)
+    assert.equal(frames[0].height, 240)
+    assert.deepEqual(frames[0].jpeg, j3)
+
+    const stats = decoder.stats
+    assert.equal(stats.framesDecoded, 3)
+    assert.equal(stats.framesCoalesced, 2)
+    assert.equal(stats.inFlight, 0)
+
+    // Lazy base64 getter computes only on access and caches identical string
+    const desc = Object.getOwnPropertyDescriptor(frames[0], 'base64')
+    assert.equal(typeof desc?.get, 'function')
+    const expectedB64 = j3.toString('base64')
+    assert.equal(frames[0].base64, expectedB64)
+    assert.equal(frames[0].base64, expectedB64)
+  } finally {
+    decoder.close()
+    rmSync(tmpDir, { recursive: true, force: true })
   }
 })

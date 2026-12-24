@@ -118,6 +118,8 @@ export class SkydiveBridgeServer {
     handshakes: 0,
     framesReceived: 0,
     keyframesDecoded: 0,
+    framesDropped: 0,
+    framesCoalesced: 0,
     turnsExecuted: 0,
     commandsSent: 0,
     commandAcks: 0,
@@ -187,12 +189,19 @@ export class SkydiveBridgeServer {
     let compactions = this.#stats.compactions
     let llmCompactions = this.#stats.llmCompactions
     let deterministicCompactions = this.#stats.deterministicCompactions
+    let framesDropped = this.#stats.framesDropped
+    let framesCoalesced = this.#stats.framesCoalesced
     for (const s of this.#sessions.values()) {
       const ds = s.dualBrain?.stats
       if (ds) {
         compactions += ds.compactions || 0
         llmCompactions += ds.llmCompactions || 0
         deterministicCompactions += ds.deterministicCompactions || 0
+      }
+      const dec = s.streamDecoder?.stats
+      if (dec) {
+        framesDropped += dec.framesDropped || 0
+        framesCoalesced += dec.framesCoalesced || 0
       }
     }
     return {
@@ -206,6 +215,8 @@ export class SkydiveBridgeServer {
       coordSpace: this.config.coordSpace,
       decoderMode: this.config.decoderMode,
       apiTransport: this.brain.lastTransport || 'unknown',
+      framesDropped,
+      framesCoalesced,
       system1Turns: this.#stats.system1Turns,
       system2Turns: this.#stats.system2Turns,
       escalations: this.#stats.escalations,
@@ -218,6 +229,8 @@ export class SkydiveBridgeServer {
       avgDecodeMs,
       stats: {
         ...this.#stats,
+        framesDropped,
+        framesCoalesced,
         compactions,
         llmCompactions,
         deterministicCompactions,
@@ -420,7 +433,8 @@ export class SkydiveBridgeServer {
       session.streamDecoder = new PersistentH264Decoder({
         ffmpegPath: this.ffmpegPath,
         maxWidth: speed === 'ultrafast' ? 720 : 1056,
-        quality: 5,
+        quality: speed === 'ultrafast' ? 7 : 5,
+        maxInFlight: 3,
         onFrame: decoded => recordDecodedFrame(decoded),
         onError: err => {
           session.lastError = err?.message || String(err)
@@ -855,6 +869,11 @@ export class SkydiveBridgeServer {
       this.#stats.compactions += ds.compactions || 0
       this.#stats.llmCompactions += ds.llmCompactions || 0
       this.#stats.deterministicCompactions += ds.deterministicCompactions || 0
+    }
+    const dec = session.streamDecoder?.stats
+    if (dec) {
+      this.#stats.framesDropped += dec.framesDropped || 0
+      this.#stats.framesCoalesced += dec.framesCoalesced || 0
     }
     try { session.streamDecoder?.close?.() } catch {}
     session.streamDecoder = null
