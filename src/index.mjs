@@ -184,6 +184,7 @@ export function apply(ctx, input = {}) {
   try {
     ctx.inject?.(['dshGo'], native => {
       try {
+        phoneController.attachStorage?.(native.dshGo?.storage)
         attachUi(native, { bridge, phoneController })
       } catch (err) {
         ctx.logger?.warn?.('dsh-plugin-skydive-deepseek: UI attach failed: %s', err?.message || String(err))

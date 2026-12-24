@@ -282,7 +282,15 @@ export class DshPhoneAdapter {
   }
 
   _toolsService(exec) {
-    return exec?.tools || this.ctx?.tools || this.ctx?.get?.('tools') || null
+    if (exec?.tools) return exec.tools
+    if (!this.ctx) return null
+    if (typeof this.ctx.get === 'function') {
+      try {
+        const svc = this.ctx.get('tools')
+        if (svc) return svc
+      } catch {}
+    }
+    try { return this.ctx.tools || null } catch { return null }
   }
 
   has(shortOrFullName, toolsOverride = null) {

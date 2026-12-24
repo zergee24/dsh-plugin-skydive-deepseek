@@ -7,6 +7,14 @@ const VALID_MODES = new Set(['drive', 'dry-run', 'guide', 'stealth'])
 const VALID_VISION_MODES = new Set(['adaptive', 'always', 'tree-only'])
 const VALID_SAFETY_MODES = new Set(['balanced', 'strict', 'host-only'])
 
+function safeGet(ctx, key) {
+  if (!ctx) return undefined
+  if (typeof ctx.get === 'function') {
+    try { return ctx.get(key) } catch { return undefined }
+  }
+  try { return ctx[key] } catch { return undefined }
+}
+
 export class PhoneVlaController {
   constructor({ ctx = null, config, brain, adapter = null, routineStore = null } = {}) {
     this.ctx = ctx
@@ -14,12 +22,18 @@ export class PhoneVlaController {
     this.brain = brain
     this.adapter = adapter || new DshPhoneAdapter({ ctx })
     this.routineStore = routineStore || new RoutineStore({
-      storage: ctx?.dshGo?.storage || null,
+      storage: safeGet(ctx, 'dshGo')?.storage || null,
     })
     this._sessions = new Map()
     this._listeners = new Set()
     this._activeRun = null
     this._disposed = false
+  }
+
+  attachStorage(storage) {
+    if (storage && this.routineStore) {
+      this.routineStore.storage = storage
+    }
   }
 
   _sessionState(sessionId = 'default') {

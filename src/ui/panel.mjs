@@ -24,13 +24,13 @@ export function buildPanelView(bridgeStatus, phoneStatus = null) {
     if (phoneStatus.lastUncertain) {
       children.push({
         type: 'keyValue',
-        rows: [
+        items: [
           ['⚠ 未知状态警告', phoneStatus.lastUncertain.reason || '最后一次动作结果未知'],
         ],
       })
       children.push({
         type: 'actions',
-        items: [{ label: '清除未知警告', action: { id: 'clear_uncertain' } }],
+        items: [{ label: '清除未知警告', action: 'clear_uncertain' }],
       })
     }
 
@@ -41,7 +41,7 @@ export function buildPanelView(bridgeStatus, phoneStatus = null) {
 
     children.push({
       type: 'keyValue',
-      rows: [
+      items: [
         ['手机 VLA 状态', phoneStatus.active ? `执行中 · 第 ${phoneStatus.active.step} 步 (${phoneStatus.active.elapsedSec}s)` : (phoneStatus.last ? `${phoneStatus.last.status} · ${phoneStatus.last.summary}` : '空闲 / Idle')],
         ['运行模式 / Mode', MODE_LABELS[phoneStatus.mode] || phoneStatus.mode],
         ['视觉策略 / Vision', VISION_LABELS[phoneStatus.visionMode] || phoneStatus.visionMode],
@@ -56,7 +56,7 @@ export function buildPanelView(bridgeStatus, phoneStatus = null) {
       items: [
         ...Object.entries(MODE_LABELS).map(([id, label]) => ({
           label: phoneStatus.mode === id ? `● ${label}` : label,
-          action: { id: `mode:${id}` },
+          action: { id: 'mode', args: { value: id } },
         })),
       ],
     })
@@ -66,7 +66,7 @@ export function buildPanelView(bridgeStatus, phoneStatus = null) {
       items: [
         ...Object.entries(VISION_LABELS).map(([id, label]) => ({
           label: phoneStatus.visionMode === id ? `● ${label}` : label,
-          action: { id: `vision:${id}` },
+          action: { id: 'vision', args: { value: id } },
         })),
       ],
     })
@@ -76,7 +76,7 @@ export function buildPanelView(bridgeStatus, phoneStatus = null) {
       items: [
         ...Object.entries(SAFETY_LABELS).map(([id, label]) => ({
           label: phoneStatus.safetyMode === id ? `● ${label}` : label,
-          action: { id: `safety:${id}` },
+          action: { id: 'safety', args: { value: id } },
         })),
       ],
     })
@@ -84,8 +84,8 @@ export function buildPanelView(bridgeStatus, phoneStatus = null) {
     children.push({
       type: 'actions',
       items: [
-        { label: '立即停止', action: { id: 'abort' } },
-        { label: '保存 Routine', action: { id: 'save_routine' } },
+        { label: '立即停止', action: 'abort' },
+        { label: '保存 Routine', action: 'save_routine' },
       ],
     })
   }
@@ -93,7 +93,7 @@ export function buildPanelView(bridgeStatus, phoneStatus = null) {
   // Compact Route-B WebRTC bridge section
   children.push({
     type: 'keyValue',
-    rows: [
+    items: [
       ['WebRTC 桥 / Route-B', bridgeStatus.running ? '运行中 / Running' : '已停止 / Stopped'],
       ['端点 / sdUrl', bridgeStatus.sdUrl || '—'],
       ['ffmpeg', bridgeStatus.ffmpegPath ? '已就绪 / Ready' : '缺失 / Missing'],
@@ -106,11 +106,11 @@ export function buildPanelView(bridgeStatus, phoneStatus = null) {
     items: [
       {
         label: bridgeStatus.running ? '停止协议桥' : '启动协议桥',
-        action: { id: bridgeStatus.running ? 'stop' : 'start' },
+        action: bridgeStatus.running ? 'stop' : 'start',
       },
       {
         label: '刷新状态',
-        action: { id: 'refresh' },
+        action: 'refresh',
       },
     ],
   })
@@ -145,26 +145,27 @@ export function attachUi(ctx, { bridge, phoneController = null }) {
   }
 
   if (phoneController) {
-    for (const id of Object.keys(MODE_LABELS)) {
-      actions[`mode:${id}`] = () => {
-        phoneController.setMode(id)
-        ui.refresh?.('skydive-bridge')
-        return { toast: `已切换模式：${MODE_LABELS[id]}` }
-      }
+    const readActionValue = event => event?.args?.value ?? event?.value?.value ?? event?.value
+    actions.mode = (_scope, event) => {
+      const id = readActionValue(event)
+      if (!MODE_LABELS[id]) return { toast: `无效模式：${String(id)}` }
+      phoneController.setMode(id)
+      ui.refresh?.('skydive-bridge')
+      return { toast: `已切换模式：${MODE_LABELS[id]}` }
     }
-    for (const id of Object.keys(VISION_LABELS)) {
-      actions[`vision:${id}`] = () => {
-        phoneController.setVisionMode(id)
-        ui.refresh?.('skydive-bridge')
-        return { toast: `已切换视觉：${VISION_LABELS[id]}` }
-      }
+    actions.vision = (_scope, event) => {
+      const id = readActionValue(event)
+      if (!VISION_LABELS[id]) return { toast: `无效视觉策略：${String(id)}` }
+      phoneController.setVisionMode(id)
+      ui.refresh?.('skydive-bridge')
+      return { toast: `已切换视觉：${VISION_LABELS[id]}` }
     }
-    for (const id of Object.keys(SAFETY_LABELS)) {
-      actions[`safety:${id}`] = () => {
-        phoneController.setSafetyMode(id)
-        ui.refresh?.('skydive-bridge')
-        return { toast: `已切换安全：${SAFETY_LABELS[id]}` }
-      }
+    actions.safety = (_scope, event) => {
+      const id = readActionValue(event)
+      if (!SAFETY_LABELS[id]) return { toast: `无效安全策略：${String(id)}` }
+      phoneController.setSafetyMode(id)
+      ui.refresh?.('skydive-bridge')
+      return { toast: `已切换安全：${SAFETY_LABELS[id]}` }
     }
     actions.abort = () => {
       const res = phoneController.abort()
@@ -182,20 +183,26 @@ export function attachUi(ctx, { bridge, phoneController = null }) {
       return { toast: res.saved ? `已保存 Routine：${res.name}` : res.reason }
     }
 
+    if (typeof ui.on === 'function') {
+      disposers.push(ui.on('abort', actions.abort))
+    }
     if (typeof ui.strip === 'function') {
-      disposers.push(ui.strip('abort', {
-        visible: () => Boolean(phoneController.status().active),
-        text: () => {
+      disposers.push(ui.strip('abort', (_scope, emit) => {
+        const render = () => {
           const act = phoneController.status().active
-          if (!act) return 'VLA · 急停'
+          if (!act) {
+            emit(null)
+            return
+          }
           const modeLabel = MODE_LABELS[act.mode] || act.mode
-          return `${modeLabel} · 第${act.step}步 · ${act.elapsedSec}s · 急停`
-        },
-        onTap: () => {
-          const res = phoneController.abort()
-          ui.refresh?.('skydive-bridge')
-          return { toast: res.aborted ? '已急停' : '当前无运行中任务' }
-        },
+          emit({
+            text: `${modeLabel} · 第${act.step}步 · ${act.elapsedSec}s · 急停`,
+            icon: 'stop',
+            tone: 'bad',
+          })
+        }
+        render()
+        return phoneController.subscribe(render)
       }))
     }
 

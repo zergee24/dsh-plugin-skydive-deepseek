@@ -60,16 +60,20 @@ test('Plugin lifecycle registers all 8 tools, starts/stops bridge cleanly, and e
     assert.equal(registered.size, 8)
     assert.equal(panelSpec.id, 'skydive-bridge')
     assert.equal(stripSpec.id, 'abort')
-    assert.equal(stripSpec.spec.visible(), false)
+    assert.equal(typeof stripSpec.spec, 'function')
+    const stripEmissions = []
+    const stripDispose = stripSpec.spec({ sessionId: 'sess-a' }, value => stripEmissions.push(value))
+    assert.equal(stripEmissions.at(-1), null)
+    if (typeof stripDispose === 'function') stripDispose()
 
     const pStatus = await registered.get('phone_vla_status').execute({}, { agent: { id: 'sess-a' } })
     assert.equal(pStatus.sessionId, 'sess-a')
     assert.equal(pStatus.visionMode, 'adaptive')
 
     // Panel mode/vision/safety toggles work cleanly
-    panelSpec.spec.actions['mode:stealth']()
-    panelSpec.spec.actions['vision:always']()
-    panelSpec.spec.actions['safety:strict']()
+    panelSpec.spec.actions.mode({}, { args: { value: 'stealth' } })
+    panelSpec.spec.actions.vision({}, { args: { value: 'always' } })
+    panelSpec.spec.actions.safety({}, { args: { value: 'strict' } })
     const afterToggle = bridge.phoneController.status()
     assert.equal(afterToggle.mode, 'stealth')
     assert.equal(afterToggle.visionMode, 'always')
@@ -89,6 +93,12 @@ test('Plugin lifecycle registers all 8 tools, starts/stops bridge cleanly, and e
     const view = panelSpec.spec.view()
     assert.equal(view.type, 'stack')
     assert.equal(view.title, 'Skydive·DS')
+    for (const child of view.children) {
+      if (child.type === 'keyValue') {
+        assert.ok(Array.isArray(child.items), 'keyValue must use items array')
+        assert.equal(child.rows, undefined)
+      }
+    }
 
     const st2 = await registered.get('skydive_ds_stop').execute()
     assert.equal(st2.running, false)
@@ -99,4 +109,53 @@ test('Plugin lifecycle registers all 8 tools, starts/stops bridge cleanly, and e
   assert.equal(registered.size, 0)
   assert.equal(panelSpec, null)
   assert.equal(stripSpec, null)
+})
+
+test('apply() succeeds under strict Cordis proxy that forbids uninjected ctx.dshGo and auto-starts bridge', async () => {
+  const registered = new Map()
+  const cleanups = []
+  const rawCtx = {
+    get(name) {
+      if (name === 'dshGo') return undefined
+      return undefined
+    },
+    effect(fn) {
+      const dispose = fn()
+      if (typeof dispose === 'function') cleanups.push(dispose)
+    },
+    tools: {
+      register(def) {
+        registered.set(def.name, def)
+        return () => registered.delete(def.name)
+      },
+    },
+    inject() {},
+  }
+  const strictCtx = new Proxy(rawCtx, {
+    get(target, prop, receiver) {
+      if (prop === 'dshGo') {
+        throw new Error('cannot get property "dshGo" without inject')
+      }
+      return Reflect.get(target, prop, receiver)
+    },
+  })
+
+  const bridge = apply(strictCtx, { host: '127.0.0.1', port: 0, autoStart: true })
+  try {
+    let health = null
+    for (let i = 0; i < 40; i++) {
+      if (bridge.url) {
+        health = await fetch(`${bridge.url}/health`).then(r => r.json())
+        break
+      }
+      await new Promise(r => setTimeout(r, 25))
+    }
+    assert.ok(health, 'bridge failed to auto-start under strict Cordis proxy')
+    assert.equal(health.ok, true)
+    assert.equal(health.running, true)
+    assert.match(health.sdUrl, /^http:\/\/127\.0\.0\.1:\d+\/realtime\/sd$/)
+  } finally {
+    for (const d of cleanups.reverse()) await d()
+    await bridge.stop()
+  }
 })
