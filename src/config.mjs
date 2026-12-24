@@ -1,6 +1,9 @@
 const CHANNEL_VALUES = new Set(['auto', 'host', 'openai-compatible'])
 const COORD_SPACE_VALUES = new Set(['norm1000', 'norm1', 'pixels'])
 const SAFETY_VALUES = new Set(['balanced', 'strict', 'off'])
+const DECODER_MODE_VALUES = new Set(['stream', 'oneshot'])
+const DEEP_THINK_MODE_VALUES = new Set(['auto', 'always', 'off'])
+const API_PROTOCOL_VALUES = new Set(['auto', 'messages', 'chat-completions'])
 const MODE_VALUES = new Set(['drive', 'dry-run', 'guide', 'stealth'])
 const VISION_MODE_VALUES = new Set(['adaptive', 'always', 'tree-only'])
 const PHONE_SAFETY_VALUES = new Set(['balanced', 'strict', 'host-only'])
@@ -16,11 +19,14 @@ export const DEFAULT_CONFIG = Object.freeze({
   apiKey: '',
   model: 'deepseek-flash',
   coordSpace: 'norm1000',
-  maxTurns: 20,
+  maxTurns: 25,
   maxActionsPerTurn: 6,
   settleMs: 400,
   frameWaitMs: 4000,
   safetyMode: 'balanced',
+  decoderMode: 'stream',
+  deepThinkMode: 'auto',
+  apiProtocol: 'auto',
   ffmpegPath: '',
   autoStart: false,
   // Option 1: pure dsh-Go 2.3.2 phone VLA plugin settings
@@ -87,8 +93,8 @@ export function validateConfig(input = {}) {
   if (!COORD_SPACE_VALUES.has(value.coordSpace)) {
     issues.push({ message: 'coordSpace must be norm1000, norm1, or pixels' })
   }
-  if (!isIntInRange(value.maxTurns, 1, 60)) {
-    issues.push({ message: 'maxTurns must be an integer between 1 and 60' })
+  if (!isIntInRange(value.maxTurns, 1, 80)) {
+    issues.push({ message: 'maxTurns must be an integer between 1 and 80' })
   }
   if (!isIntInRange(value.maxActionsPerTurn, 1, 12)) {
     issues.push({ message: 'maxActionsPerTurn must be an integer between 1 and 12' })
@@ -101,6 +107,15 @@ export function validateConfig(input = {}) {
   }
   if (!SAFETY_VALUES.has(value.safetyMode)) {
     issues.push({ message: 'safetyMode must be balanced, strict, or off' })
+  }
+  if (!DECODER_MODE_VALUES.has(value.decoderMode)) {
+    issues.push({ message: 'decoderMode must be stream or oneshot' })
+  }
+  if (!DEEP_THINK_MODE_VALUES.has(value.deepThinkMode)) {
+    issues.push({ message: 'deepThinkMode must be auto, always, or off' })
+  }
+  if (!API_PROTOCOL_VALUES.has(value.apiProtocol)) {
+    issues.push({ message: 'apiProtocol must be auto, messages, or chat-completions' })
   }
   if (typeof value.ffmpegPath !== 'string') {
     issues.push({ message: 'ffmpegPath must be a string' })

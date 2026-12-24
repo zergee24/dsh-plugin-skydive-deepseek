@@ -58,7 +58,7 @@ export function apply(ctx, input = {}) {
           mode: { type: 'string', enum: ['drive', 'dry-run', 'guide', 'stealth'] },
           visionMode: { type: 'string', enum: ['adaptive', 'always', 'tree-only'] },
           safetyMode: { type: 'string', enum: ['balanced', 'strict', 'host-only'] },
-          maxTurns: { type: 'integer', minimum: 1, maximum: 60 },
+          maxTurns: { type: 'integer', minimum: 1, maximum: 80 },
           background: { type: 'boolean' },
           routineName: { type: 'string' },
           params: { type: 'object' },

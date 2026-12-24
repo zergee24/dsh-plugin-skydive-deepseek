@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import test from 'node:test'
-import { DeepSeekBrain, SYSTEM_PROMPT } from '../src/brain/deepseek-brain.mjs'
+import { DeepSeekBrain, SYSTEM_PROMPT, normalizePlan, resolveMessagesEndpoint } from '../src/brain/deepseek-brain.mjs'
 import { validateConfig } from '../src/config.mjs'
 
 const sampleFrame = { seq: 1, width: 360, height: 640, base64: Buffer.from('fake-jpeg').toString('base64') }
@@ -189,7 +189,7 @@ test('DeepSeekBrain falls back to host LLM when credentials store resolves empty
   assert.equal(plan.actions[0].type, 'tap_text')
 })
 
-test('DeepSeekBrain retries empty length-truncated reasoning response with max_tokens 8192 and thinking disabled', async () => {
+test('DeepSeekBrain retries empty length-truncated reasoning response with max_tokens 32768 and thinking disabled', async () => {
   const bodies = []
   const fetchImpl = async (_url, init) => {
     bodies.push(JSON.parse(init.body))
@@ -233,9 +233,9 @@ test('DeepSeekBrain retries empty length-truncated reasoning response with max_t
   const brain = new DeepSeekBrain({ config: value, fetchImpl })
   const plan = await brain.planTurn({ goal: '玩一把2048', frame: sampleFrame, turn: 1, reasoningEffort: 'low' })
   assert.equal(bodies.length, 2)
-  assert.equal(bodies[0].max_tokens, 4096)
+  assert.equal(bodies[0].max_tokens, 8192)
   assert.equal(bodies[0].reasoning_effort, 'low')
-  assert.equal(bodies[1].max_tokens, 8192)
+  assert.equal(bodies[1].max_tokens, 32768)
   assert.deepEqual(bodies[1].thinking, { type: 'disabled' })
   assert.equal(bodies[1].reasoning_effort, undefined)
   assert.ok(bodies[1].messages[1].content[0].text.includes('compact single-line JSON'))
@@ -326,20 +326,253 @@ test('DeepSeekBrain throws enriched EMPTY_MODEL_RESPONSE after all 3 attempts re
     },
   )
   assert.equal(bodies.length, 3)
-  assert.equal(bodies[0].max_tokens, 4096)
-  assert.equal(bodies[1].max_tokens, 8192)
+  assert.equal(bodies[0].max_tokens, 8192)
+  assert.equal(bodies[1].max_tokens, 32768)
   assert.deepEqual(bodies[1].thinking, { type: 'disabled' })
-  assert.equal(bodies[2].max_tokens, 8192)
+  assert.equal(bodies[2].max_tokens, 32768)
   assert.equal(bodies[2].thinking, undefined)
   assert.equal(bodies[2].reasoning_effort, undefined)
 })
 
-test('Config maxTurns defaults to 20 and validates range 1..60', () => {
+test('Config maxTurns defaults to 25 and validates range 1..80', () => {
   const def = validateConfig({})
-  assert.equal(def.value.maxTurns, 20)
-  const ok60 = validateConfig({ maxTurns: 60 })
-  assert.equal(ok60.value.maxTurns, 60)
-  assert.equal(ok60.issues, undefined)
-  const bad61 = validateConfig({ maxTurns: 61 })
-  assert.ok(bad61.issues?.some(i => i.message.includes('1 and 60')))
+  assert.equal(def.value.maxTurns, 25)
+  const ok80 = validateConfig({ maxTurns: 80 })
+  assert.equal(ok80.value.maxTurns, 80)
+  assert.equal(ok80.issues, undefined)
+  const bad81 = validateConfig({ maxTurns: 81 })
+  assert.ok(bad81.issues?.some(i => i.message.includes('1 and 80')))
+})
+
+test('resolveMessagesEndpoint normalizes DeepSeek and explicit endpoints', () => {
+  assert.equal(resolveMessagesEndpoint('https://api.deepseek.com/v1'), 'https://api.deepseek.com/anthropic/v1/messages')
+  assert.equal(resolveMessagesEndpoint('https://api.deepseek.com'), 'https://api.deepseek.com/anthropic/v1/messages')
+  assert.equal(resolveMessagesEndpoint('https://api.deepseek.com/anthropic/v1'), 'https://api.deepseek.com/anthropic/v1/messages')
+  assert.equal(resolveMessagesEndpoint('https://api.deepseek.com/v1', 'https://proxy.example/anthropic'), 'https://proxy.example/anthropic/v1/messages')
+  assert.equal(resolveMessagesEndpoint('https://api.deepseek.com/v1', 'https://proxy.example/custom/messages'), 'https://proxy.example/custom/messages')
+})
+
+test('normalizePlan extracts memoryPatch, needDeepThink, and bounded label', () => {
+  const plan = normalizePlan(JSON.stringify({
+    thought: 'inspect board',
+    actions: [],
+    memory_patch: { phase: 'planning', plan: ['merge left'], step_index: 0, add_fact: 'top-left is 128' },
+    need_deep_think: true,
+    label: 'x'.repeat(120),
+  }))
+  assert.deepEqual(plan.memoryPatch, { phase: 'planning', plan: ['merge left'], step_index: 0, add_fact: 'top-left is 128' })
+  assert.equal(plan.needDeepThink, true)
+  assert.equal(plan.label.length, 80)
+  assert.equal(plan.continue, true)
+
+  const camel = normalizePlan({
+    thought: 'ok',
+    actions: [{ type: 'click', x: 100, y: 200 }],
+    memoryPatch: { phase: 'done' },
+    needDeepThink: false,
+    label: 'Clicking',
+  })
+  assert.deepEqual(camel.memoryPatch, { phase: 'done' })
+  assert.equal(camel.needDeepThink, false)
+  assert.equal(camel.label, 'Clicking')
+})
+
+test('DeepSeekBrain parses Native Messages API SSE thinking_delta and text_delta', async () => {
+  const calls = []
+  const thinkingChunks = []
+  const sseChunks = [
+    'event: message_start\ndata: {"type":"message_start","message":{"usage":{"output_tokens":0}}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"analyze "}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"board"}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\\"thought\\":\\"move left\\","}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"\\"actions\\":[{\\"type\\":\\"fling\\",\\"x\\":700,\\"y\\":500,\\"dx\\":-400,\\"dy\\":0}],\\"continue\\":true}"}}\n\n',
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}\n\n',
+    'data: [DONE]\n\n',
+  ]
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, headers: init.headers, body: JSON.parse(init.body) })
+    const encoder = new TextEncoder()
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const chunk of sseChunks) controller.enqueue(encoder.encode(chunk))
+        controller.close()
+      },
+    })
+    return {
+      ok: true,
+      headers: new Headers({ 'content-type': 'text/event-stream; charset=utf-8' }),
+      body: stream,
+    }
+  }
+  const { value } = validateConfig({
+    channel: 'openai-compatible',
+    apiBaseUrl: 'https://api.deepseek.com/v1',
+    apiKey: 'sk-msg-test',
+    model: 'deepseek-flash',
+  })
+  const brain = new DeepSeekBrain({ config: { ...value, apiProtocol: 'messages' }, fetchImpl })
+  const plan = await brain.planTurn({
+    goal: 'play 2048',
+    frame: sampleFrame,
+    turn: 1,
+    thinkingMode: 'enabled',
+    reasoningEffort: 'high',
+    maxTokens: 6144,
+    onThinkingDelta: delta => thinkingChunks.push(delta),
+  })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, 'https://api.deepseek.com/anthropic/v1/messages')
+  assert.equal(calls[0].headers['anthropic-version'], '2023-06-01')
+  assert.equal(calls[0].headers.accept, 'text/event-stream')
+  assert.equal(calls[0].headers['x-api-key'], 'sk-msg-test')
+  assert.equal(calls[0].body.stream, true)
+  assert.equal(calls[0].body.max_tokens, 6144)
+  assert.deepEqual(calls[0].body.thinking, { type: 'enabled' })
+  assert.deepEqual(calls[0].body.output_config, { effort: 'high' })
+  assert.equal(calls[0].body.temperature, undefined)
+  assert.equal(calls[0].body.messages[0].content[0].type, 'image')
+  assert.equal(thinkingChunks.join(''), 'analyze board')
+  assert.equal(brain.lastTransport, 'messages')
+  assert.equal(plan.actions[0].type, 'fling')
+})
+
+test('DeepSeekBrain auto-falls back from Messages API HTTP 404 to /chat/completions and caches host', async () => {
+  const urls = []
+  const fetchImpl = async (url, init) => {
+    urls.push(url)
+    if (url.includes('/anthropic/v1/messages')) {
+      return {
+        ok: false,
+        status: 404,
+        async text() { return 'not found' },
+      }
+    }
+    const body = JSON.parse(init.body)
+    assert.ok(body.messages[1].content[1].type === 'image_url')
+    return {
+      ok: true,
+      async json() {
+        return {
+          choices: [{ message: { content: '{"thought":"ok","actions":[{"type":"click","x":100,"y":100}],"continue":false}' } }],
+        }
+      },
+    }
+  }
+  const ctx = {
+    get(name) {
+      if (name === 'deepseekAuth') {
+        return {
+          candidates(req) {
+            if (req.accepts.includes('account')) {
+              return [{
+                endpoint: 'https://api.deepseek.com',
+                async resolve() {
+                  return { credentialHeaders: { 'x-dsh-auth-token': 'tok-123' } }
+                },
+              }]
+            }
+            return []
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  const { value } = validateConfig({ channel: 'auto', apiKey: '' })
+  const brain = new DeepSeekBrain({ ctx, config: { ...value, apiProtocol: 'auto' }, fetchImpl })
+  const plan1 = await brain.planTurn({ goal: 'tap', frame: sampleFrame, turn: 1 })
+  assert.equal(plan1.actions[0].type, 'click')
+  assert.equal(brain.lastTransport, 'chat-completions')
+  assert.deepEqual(urls, [
+    'https://api.deepseek.com/anthropic/v1/messages',
+    'https://api.deepseek.com/v1/chat/completions',
+  ])
+
+  urls.length = 0
+  await brain.planTurn({ goal: 'tap again', frame: sampleFrame, turn: 2 })
+  assert.deepEqual(urls, ['https://api.deepseek.com/v1/chat/completions'])
+})
+
+test('DeepSeekBrain explicit apiProtocol=messages throws on HTTP error without falling back', async () => {
+  const urls = []
+  const fetchImpl = async (url) => {
+    urls.push(url)
+    return {
+      ok: false,
+      status: 404,
+      async text() { return 'endpoint missing' },
+    }
+  }
+  const { value } = validateConfig({
+    channel: 'openai-compatible',
+    apiBaseUrl: 'https://api.deepseek.com/v1',
+    apiKey: 'sk-msg-err',
+    model: 'deepseek-flash',
+    apiProtocol: 'messages',
+  })
+  const brain = new DeepSeekBrain({ config: value, fetchImpl })
+  await assert.rejects(
+    () => brain.planTurn({ goal: 'tap', frame: sampleFrame, turn: 1 }),
+    /Messages API HTTP 404/,
+  )
+  assert.deepEqual(urls, ['https://api.deepseek.com/anthropic/v1/messages'])
+})
+
+test('DeepSeekBrain maps effort=max natively on Messages API and to high with HTTP 400 max_tokens clamp on chat-completions', async () => {
+  const msgBodies = []
+  const msgFetch = async (_url, init) => {
+    msgBodies.push(JSON.parse(init.body))
+    const encoder = new TextEncoder()
+    return {
+      ok: true,
+      headers: new Headers({ 'content-type': 'text/event-stream' }),
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\\"thought\\":\\"max\\",\\"actions\\":[{\\"type\\":\\"task_finish\\",\\"title\\":\\"ok\\"}],\\"continue\\":false}"}}\n\n'))
+          controller.close()
+        },
+      }),
+    }
+  }
+  const { value: msgCfg } = validateConfig({
+    channel: 'openai-compatible',
+    apiBaseUrl: 'https://api.deepseek.com/v1',
+    apiKey: 'sk-max',
+    model: 'deepseek-flash',
+    apiProtocol: 'messages',
+  })
+  const msgBrain = new DeepSeekBrain({ config: msgCfg, fetchImpl: msgFetch })
+  await msgBrain.planTurn({ goal: 'solve', frame: sampleFrame, turn: 1, thinkingMode: 'enabled', reasoningEffort: 'max', maxTokens: 65536 })
+  assert.equal(msgBodies[0].max_tokens, 65536)
+  assert.deepEqual(msgBodies[0].output_config, { effort: 'max' })
+
+  const chatBodies = []
+  const chatFetch = async (_url, init) => {
+    const body = JSON.parse(init.body)
+    chatBodies.push(body)
+    if (body.max_tokens > 8192) {
+      return { ok: false, status: 400, async text() { return '{"error":"max_tokens too large"}' } }
+    }
+    return {
+      ok: true,
+      async json() {
+        return {
+          choices: [{ message: { content: '{"thought":"clamped","actions":[{"type":"click","x":10,"y":20}],"continue":false}' } }],
+        }
+      },
+    }
+  }
+  const { value: chatCfg } = validateConfig({
+    channel: 'openai-compatible',
+    apiBaseUrl: 'http://127.0.0.1:9/v1',
+    apiKey: 'sk-clamp',
+    model: 'deepseek-flash',
+    apiProtocol: 'chat-completions',
+  })
+  const chatBrain = new DeepSeekBrain({ config: chatCfg, fetchImpl: chatFetch })
+  const plan = await chatBrain.planTurn({ goal: 'solve', frame: sampleFrame, turn: 1, thinkingMode: 'enabled', reasoningEffort: 'max', maxTokens: 65536 })
+  assert.equal(plan.actions[0].type, 'click')
+  assert.equal(chatBodies[0].max_tokens, 65536)
+  assert.equal(chatBodies[0].reasoning_effort, 'high')
+  assert.equal(chatBodies[chatBodies.length - 1].max_tokens, 8192)
 })

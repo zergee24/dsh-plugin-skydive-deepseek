@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { compareFingerprints, computeFrameFingerprint } from './frame-diff.mjs'
 
 let cachedFfmpegPath
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -224,13 +225,17 @@ export class FrameStore {
 
   update(frame) {
     this.#seq += 1
+    const fingerprint = frame.fingerprint || (frame.jpeg ? computeFrameFingerprint(frame.jpeg) : null)
     this.#latest = {
       ...frame,
+      fingerprint,
       seq: this.#seq,
       capturedAt: Date.now(),
     }
     for (const waiter of Array.from(this.#waiters)) {
-      if (this.#seq > waiter.afterSeq) {
+      if (waiter.onFrame) {
+        waiter.onFrame(this.#latest)
+      } else if (this.#seq > waiter.afterSeq) {
         this.#waiters.delete(waiter)
         waiter.resolve(this.#latest)
       }
@@ -274,5 +279,393 @@ export class FrameStore {
       this.#waiters.add(waiter)
       if (signal) signal.addEventListener('abort', onAbort, { once: true })
     })
+  }
+
+  waitForVisualChange({
+    baselineFingerprint = null,
+    afterSeq = 0,
+    timeoutMs = 300,
+    minWaitMs = 40,
+    signal,
+  } = {}) {
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason || new Error('Frame wait aborted'))
+    }
+    const effectiveMinWait = baselineFingerprint ? Math.max(0, Math.min(minWaitMs, timeoutMs)) : 0
+    const isChanged = frame => {
+      if (!frame || frame.seq <= afterSeq) return false
+      if (!baselineFingerprint) return true
+      return compareFingerprints(baselineFingerprint, frame.fingerprint).changed === true
+    }
+
+    if (effectiveMinWait === 0 && isChanged(this.#latest)) {
+      return Promise.resolve(this.#latest)
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false
+      let minElapsed = effectiveMinWait === 0
+      let minTimer = null
+      let timeoutTimer = null
+
+      const cleanup = () => {
+        clearTimeout(minTimer)
+        clearTimeout(timeoutTimer)
+        this.#waiters.delete(waiter)
+        if (signal) signal.removeEventListener('abort', onAbort)
+      }
+      const finishResolve = frame => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve(frame)
+      }
+      const finishReject = err => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(err)
+      }
+      const onAbort = () => finishReject(signal.reason || new Error('Frame wait aborted'))
+
+      const waiter = {
+        afterSeq,
+        onFrame: frame => {
+          if (minElapsed && isChanged(frame)) {
+            finishResolve(frame)
+          }
+        },
+        resolve: finishResolve,
+        reject: finishReject,
+      }
+
+      if (effectiveMinWait > 0) {
+        minTimer = setTimeout(() => {
+          minElapsed = true
+          if (isChanged(this.#latest)) {
+            finishResolve(this.#latest)
+          }
+        }, effectiveMinWait)
+      }
+
+      timeoutTimer = setTimeout(() => {
+        if (this.#latest) {
+          finishResolve(this.#latest)
+        } else {
+          finishReject(new Error(`Timed out waiting for visual change (${timeoutMs}ms)`))
+        }
+      }, timeoutMs)
+
+      this.#waiters.add(waiter)
+      if (signal) signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+}
+
+const JPEG_SOI = Buffer.from([0xff, 0xd8])
+const JPEG_EOI = Buffer.from([0xff, 0xd9])
+// H.264 Access Unit Delimiter (AUD) flushes the ffmpeg h264 parser immediately after each AU.
+const H264_AUD = Buffer.from([0x00, 0x00, 0x00, 0x01, 0x09, 0xf0])
+const MAX_STDOUT_BUFFER_BYTES = 4 * 1024 * 1024
+const RESTART_BACKOFF_MS = [150, 500, 1500, 1500, 1500]
+const MAX_RESTARTS = 5
+const KEYFRAME_REQUEST_COOLDOWN_MS = 500
+
+export class PersistentH264Decoder {
+  #ffmpegPath
+  #maxWidth
+  #quality
+  #onFrame
+  #onError
+  #onNeedKeyframe
+  #proc = null
+  #closed = false
+  #synced = false
+  #stdoutBuf = Buffer.alloc(0)
+  #pushTimes = []
+  #lastPushAt = 0
+  #framesDecoded = 0
+  #restarts = 0
+  #lastDecodeMs = 0
+  #totalDecodeMs = 0
+  #restartTimer = null
+  #lastKeyframeRequestAt = 0
+
+  constructor({
+    ffmpegPath = '',
+    maxWidth = 1056,
+    quality = 5,
+    onFrame = null,
+    onError = null,
+    onNeedKeyframe = null,
+  } = {}) {
+    this.#ffmpegPath = ffmpegPath
+    this.#maxWidth = Number.isInteger(maxWidth) && maxWidth > 0 ? maxWidth : 0
+    this.#quality = Math.max(2, Math.min(31, Math.round(Number(quality) || 5)))
+    this.#onFrame = onFrame
+    this.#onError = onError
+    this.#onNeedKeyframe = onNeedKeyframe
+  }
+
+  get pid() {
+    return this.#proc?.pid ?? null
+  }
+
+  get stats() {
+    return {
+      mode: 'stream',
+      framesDecoded: this.#framesDecoded,
+      restarts: this.#restarts,
+      lastDecodeMs: this.#lastDecodeMs,
+      avgDecodeMs: this.#framesDecoded > 0
+        ? Math.round((this.#totalDecodeMs / this.#framesDecoded) * 100) / 100
+        : 0,
+      running: Boolean(this.#proc && !this.#closed && this.#proc.exitCode === null && !this.#proc.killed),
+    }
+  }
+
+  #requestKeyframe(force = false) {
+    if (this.#closed || typeof this.#onNeedKeyframe !== 'function') return
+    const now = Date.now()
+    if (!force && now - this.#lastKeyframeRequestAt < KEYFRAME_REQUEST_COOLDOWN_MS) return
+    this.#lastKeyframeRequestAt = now
+    try {
+      this.#onNeedKeyframe()
+    } catch {
+      // Ignore callback failures to keep decoder loop intact.
+    }
+  }
+
+  #buildArgs() {
+    // Use low_delay + probesize=32 + analyzeduration=0 + threads=1 WITHOUT -fflags nobuffer:
+    // ffmpeg's nobuffer flag drops the initial IDR packet during stream probing,
+    // which breaks subsequent P-frame references until the next IDR arrives.
+    return [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-flags',
+      'low_delay',
+      '-probesize',
+      '32',
+      '-analyzeduration',
+      '0',
+      '-threads',
+      '1',
+      '-f',
+      'h264',
+      '-i',
+      'pipe:0',
+      ...(this.#maxWidth > 0 ? ['-vf', `scale='min(${this.#maxWidth},iw)':-2`] : []),
+      '-f',
+      'image2pipe',
+      '-vcodec',
+      'mjpeg',
+      '-q:v',
+      String(this.#quality),
+      'pipe:1',
+    ]
+  }
+
+  #spawn() {
+    if (this.#closed || this.#proc) return Boolean(this.#proc)
+    const bin = resolveFfmpegPath(this.#ffmpegPath)
+    if (!bin) {
+      this.#onError?.(new Error('ffmpeg binary not found; install ffmpeg or set ffmpegPath'))
+      return false
+    }
+
+    const proc = spawn(bin, this.#buildArgs(), { stdio: ['pipe', 'pipe', 'pipe'] })
+    this.#proc = proc
+    this.#stdoutBuf = Buffer.alloc(0)
+    this.#pushTimes = []
+    const errChunks = []
+
+    proc.stdout.on('data', chunk => {
+      if (this.#closed || this.#proc !== proc) return
+      this.#handleStdoutChunk(chunk)
+    })
+
+    proc.stderr.on('data', chunk => {
+      if (errChunks.length < 16) errChunks.push(chunk)
+    })
+
+    proc.stdin.on('error', err => {
+      if (err?.code === 'EPIPE' || err?.code === 'ERR_STREAM_DESTROYED' || this.#closed) return
+      this.#onError?.(err)
+    })
+
+    let handledExit = false
+    const onUnexpectedExit = (reason) => {
+      if (handledExit) return
+      handledExit = true
+      if (this.#proc === proc) {
+        this.#proc = null
+      }
+      this.#stdoutBuf = Buffer.alloc(0)
+      this.#pushTimes = []
+      if (this.#closed) return
+
+      this.#synced = false
+      const stderr = Buffer.concat(errChunks).toString('utf8').trim()
+      const detail = stderr ? `${reason}: ${stderr}` : reason
+
+      if (this.#restarts < MAX_RESTARTS) {
+        const delay = RESTART_BACKOFF_MS[this.#restarts] ?? 1500
+        this.#restarts += 1
+        this.#onError?.(new Error(`PersistentH264Decoder exited (${detail}); restarting #${this.#restarts} in ${delay}ms`))
+        this.#restartTimer = setTimeout(() => {
+          this.#restartTimer = null
+          if (this.#closed) return
+          if (this.#spawn()) {
+            this.#requestKeyframe(true)
+          }
+        }, delay)
+        this.#restartTimer.unref?.()
+      } else {
+        this.#onError?.(new Error(`PersistentH264Decoder exited (${detail}); max restarts (${MAX_RESTARTS}) reached`))
+      }
+    }
+
+    proc.on('error', err => {
+      this.#onError?.(err)
+      onUnexpectedExit(err.message || 'spawn error')
+    })
+
+    proc.on('close', (code, signal) => {
+      onUnexpectedExit(signal ? `signal ${signal}` : `code ${code}`)
+    })
+
+    return true
+  }
+
+  #handleStdoutChunk(chunk) {
+    this.#stdoutBuf = this.#stdoutBuf.length === 0 ? chunk : Buffer.concat([this.#stdoutBuf, chunk])
+
+    while (this.#stdoutBuf.length > 0) {
+      const soi = this.#stdoutBuf.indexOf(JPEG_SOI)
+      if (soi === -1) {
+        // Keep trailing 0xFF in case 0xD8 arrives at the start of the next chunk.
+        this.#stdoutBuf = this.#stdoutBuf[this.#stdoutBuf.length - 1] === 0xff
+          ? Buffer.from([0xff])
+          : Buffer.alloc(0)
+        break
+      }
+      if (soi > 0) {
+        this.#stdoutBuf = this.#stdoutBuf.subarray(soi)
+      }
+      const eoi = this.#stdoutBuf.indexOf(JPEG_EOI, 2)
+      if (eoi === -1) {
+        break
+      }
+      const end = eoi + 2
+      const jpeg = Buffer.from(this.#stdoutBuf.subarray(0, end))
+      this.#stdoutBuf = this.#stdoutBuf.subarray(end)
+      this.#emitDecodedJpeg(jpeg)
+    }
+
+    if (this.#stdoutBuf.length > MAX_STDOUT_BUFFER_BYTES) {
+      const nextSoi = this.#stdoutBuf.indexOf(JPEG_SOI, 2)
+      this.#stdoutBuf = nextSoi > 0 ? Buffer.from(this.#stdoutBuf.subarray(nextSoi)) : Buffer.alloc(0)
+      this.#onError?.(new Error(`PersistentH264Decoder stdout buffer exceeded ${MAX_STDOUT_BUFFER_BYTES} bytes; resyncing`))
+    }
+  }
+
+  #emitDecodedJpeg(jpeg) {
+    try {
+      const { width, height } = readJpegDimensions(jpeg)
+      const fingerprint = computeFrameFingerprint(jpeg)
+      const pushedAt = this.#pushTimes.length > 0 ? this.#pushTimes.shift() : this.#lastPushAt
+      const decodeMs = pushedAt > 0 ? Math.max(0, Math.round((performance.now() - pushedAt) * 100) / 100) : 0
+      this.#framesDecoded += 1
+      this.#lastDecodeMs = decodeMs
+      this.#totalDecodeMs += decodeMs
+      this.#onFrame?.({
+        jpeg,
+        base64: jpeg.toString('base64'),
+        width,
+        height,
+        decodeMs,
+        hash: fingerprint.sha16,
+        fingerprint,
+      })
+    } catch (err) {
+      this.#onError?.(err)
+    }
+  }
+
+  pushAccessUnit(annexB, { isKeyframe = false, hasSps = false, hasPps = false } = {}) {
+    if (this.#closed) return false
+    const input = Buffer.isBuffer(annexB) ? annexB : Buffer.from(annexB || [])
+    if (input.length === 0) return false
+
+    if (!this.#synced) {
+      if (!(isKeyframe && hasSps && hasPps)) {
+        this.#requestKeyframe(false)
+        return false
+      }
+      if (!this.#proc && !this.#restartTimer) {
+        if (!this.#spawn()) return false
+      }
+      if (!this.#proc) {
+        this.#requestKeyframe(false)
+        return false
+      }
+      this.#synced = true
+    }
+
+    if (!this.#proc || !this.#proc.stdin || this.#proc.stdin.destroyed || this.#proc.stdin.writableEnded) {
+      this.#synced = false
+      this.#requestKeyframe(false)
+      return false
+    }
+
+    const now = performance.now()
+    this.#lastPushAt = now
+    if (this.#pushTimes.length < 64) {
+      this.#pushTimes.push(now)
+    } else {
+      this.#pushTimes.shift()
+      this.#pushTimes.push(now)
+    }
+
+    try {
+      const payload = Buffer.concat([input, H264_AUD])
+      this.#proc.stdin.write(payload)
+      return true
+    } catch (err) {
+      if (err?.code === 'EPIPE' || err?.code === 'ERR_STREAM_DESTROYED') {
+        this.#synced = false
+        this.#requestKeyframe(false)
+        return false
+      }
+      this.#onError?.(err)
+      return false
+    }
+  }
+
+  close() {
+    if (this.#closed) return
+    this.#closed = true
+    this.#synced = false
+    if (this.#restartTimer) {
+      clearTimeout(this.#restartTimer)
+      this.#restartTimer = null
+    }
+    this.#stdoutBuf = Buffer.alloc(0)
+    this.#pushTimes = []
+    const proc = this.#proc
+    this.#proc = null
+    if (proc) {
+      try { proc.stdin?.end() } catch {}
+      try { proc.kill('SIGTERM') } catch {}
+      const killTimer = setTimeout(() => {
+        try {
+          if (proc.exitCode === null) proc.kill('SIGKILL')
+        } catch {}
+      }, 200)
+      killTimer.unref?.()
+      proc.once('exit', () => clearTimeout(killTimer))
+    }
   }
 }

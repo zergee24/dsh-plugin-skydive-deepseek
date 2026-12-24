@@ -89,6 +89,13 @@ test('Plugin lifecycle registers all 8 tools, starts/stops bridge cleanly, and e
     const st0 = await registered.get('skydive_ds_status').execute()
     assert.equal(st0.running, false)
     assert.equal(st0.route.channel, 'host')
+    assert.equal(st0.decoderMode, 'stream')
+    assert.equal(st0.system1Turns, 0)
+    assert.equal(st0.system2Turns, 0)
+    assert.equal(st0.escalations, 0)
+    assert.equal(st0.stagnations, 0)
+    assert.equal('apiTransport' in st0, true)
+    assert.equal('avgDecodeMs' in st0, true)
 
     const st1 = await registered.get('skydive_ds_start').execute()
     assert.equal(st1.running, true)
@@ -96,16 +103,25 @@ test('Plugin lifecycle registers all 8 tools, starts/stops bridge cleanly, and e
 
     const health = await fetch(`${st1.url}/health`).then(r => r.json())
     assert.equal(health.ok, true)
+    assert.equal(health.decoderMode, 'stream')
+    assert.equal(health.system1Turns, 0)
+    assert.equal(health.system2Turns, 0)
 
     const view = panelSpec.spec.view()
     assert.equal(view.type, 'stack')
     assert.equal(view.title, 'Skydive·DS')
+    const kvKeys = []
     for (const child of view.children) {
       if (child.type === 'keyValue') {
         assert.ok(Array.isArray(child.items), 'keyValue must use items array')
         assert.equal(child.rows, undefined)
+        for (const [k] of child.items) kvKeys.push(k)
       }
     }
+    assert.ok(kvKeys.includes('解码 / Decoder'))
+    assert.ok(kvKeys.includes('快慢脑 / S1/S2'))
+    assert.ok(kvKeys.includes('升级 / Escalations'))
+    assert.ok(kvKeys.includes('平均耗时 / Avg'))
 
     const st2 = await registered.get('skydive_ds_stop').execute()
     assert.equal(st2.running, false)

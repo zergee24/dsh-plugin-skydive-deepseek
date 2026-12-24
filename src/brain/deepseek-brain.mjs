@@ -50,6 +50,19 @@ export const PHONE_VLA_SYSTEM_PROMPT = [
 
 const EMPTY_RESPONSE_HINT = 'Respond immediately with ONLY a compact single-line JSON object; keep reasoning minimal.'
 const VALID_REASONING_EFFORTS = new Set(['low', 'medium', 'high'])
+const DEFAULT_MAX_TOKENS = 8192
+const RETRY_MIN_MAX_TOKENS = 32768
+const ANTHROPIC_VERSION = '2023-06-01'
+const MESSAGES_FALLBACK_STATUSES = new Set([400, 404, 405, 501])
+
+class MessagesFallbackError extends Error {
+  constructor(message, { status = null, origin = '' } = {}) {
+    super(message)
+    this.code = 'MESSAGES_FALLBACK'
+    this.status = status
+    this.origin = origin
+  }
+}
 
 function createEmptyModelError({ finishReason = null, reasoningChars = 0, completionTokens = null } = {}) {
   const parts = []
@@ -95,12 +108,18 @@ export function normalizePlan(rawPlan, maxActions = 6) {
     throw new Error('Model plan must be a JSON object')
   }
   const actions = Array.isArray(obj.actions) ? obj.actions.slice(0, maxActions) : []
+  const memoryPatch = obj.memory_patch && typeof obj.memory_patch === 'object' && !Array.isArray(obj.memory_patch)
+    ? obj.memory_patch
+    : (obj.memoryPatch && typeof obj.memoryPatch === 'object' && !Array.isArray(obj.memoryPatch) ? obj.memoryPatch : null)
   return {
     thought: typeof obj.thought === 'string' ? obj.thought.slice(0, 500) : '',
     actions,
     continue: typeof obj.continue === 'boolean'
       ? obj.continue
       : !actions.some(a => ['task_finish', 'confirm', 'hangup', 'stop'].includes(String(a?.type || '').replace(/^computer\./, ''))),
+    memoryPatch,
+    needDeepThink: Boolean(obj.need_deep_think || obj.needDeepThink),
+    label: typeof obj.label === 'string' ? obj.label.slice(0, 80) : '',
   }
 }
 
@@ -153,6 +172,249 @@ function resolveCandidateEndpoint(baseUrl, candidateEndpoint) {
     return `${raw.replace(/\/+$/, '')}/v1/chat/completions`
   }
   return defaultChatCompletionsUrl(baseUrl)
+}
+
+export function resolveMessagesEndpoint(baseUrl, candidateEndpoint) {
+  const raw = (typeof candidateEndpoint === 'string' && candidateEndpoint.trim())
+    ? candidateEndpoint.trim()
+    : (typeof baseUrl === 'string' && baseUrl.trim() ? baseUrl.trim() : 'https://api.deepseek.com')
+  const trimmed = raw.replace(/\/+$/, '')
+  if (/\/messages$/i.test(trimmed)) return trimmed
+  if (/\/anthropic\/v1$/i.test(trimmed)) return `${trimmed}/messages`
+  if (/\/anthropic$/i.test(trimmed)) return `${trimmed}/v1/messages`
+  try {
+    const u = new URL(trimmed)
+    return `${u.origin}/anthropic/v1/messages`
+  } catch {
+    return `${trimmed.replace(/\/v1$/i, '')}/anthropic/v1/messages`
+  }
+}
+
+function getOrigin(urlString) {
+  try {
+    return new URL(String(urlString || '')).origin
+  } catch {
+    return ''
+  }
+}
+
+function getHostname(urlString) {
+  try {
+    return new URL(String(urlString || '')).hostname.toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+function isMessagesLikeUrl(urlString) {
+  const raw = String(urlString || '')
+  return /\/anthropic(?:\/|$)/i.test(raw) || /\/messages(?:\/|\?|$)/i.test(raw)
+}
+
+async function resolveDshDeepSeekMessagesCredential(ctx, baseUrl, signal, apiKeyEnv = 'DEEPSEEK_API_KEY') {
+  if (!ctx?.get) return null
+  const auth = ctx.get('deepseekAuth')
+  const account = ctx.get('deepseekAccount')
+  const credsStore = ctx.get('credentials')
+
+  if (auth && typeof auth.candidates === 'function') {
+    for (const kind of ['account', 'api-key']) {
+      if (signal?.aborted) throw signal.reason || new Error('aborted')
+      let candidates = []
+      try {
+        candidates = auth.candidates({
+          consumer: 'dsh-go-bridge',
+          accepts: [kind],
+          billing: kind,
+          destination: { path: '/anthropic/v1/messages' },
+        }) || []
+      } catch {
+        continue
+      }
+      const candidate = Array.isArray(candidates) ? candidates[0] : null
+      if (!candidate || 'unresolved' in candidate) continue
+      if (kind === 'api-key') {
+        try {
+          const hit = await credsStore?.resolve?.(apiKeyEnv)
+          const key = normalizeCredentialValue(hit?.value)
+          if (key) {
+            return {
+              kind: 'api-key',
+              endpoint: resolveMessagesEndpoint(baseUrl, candidate.endpoint),
+              headers: { 'x-api-key': key },
+            }
+          }
+        } catch {
+          if (signal?.aborted) throw signal.reason || new Error('aborted')
+        }
+        continue
+      }
+      try {
+        const authorization = await candidate.resolve?.(signal)
+        const rawHeaders = authorization?.credentialHeaders ?? authorization?.headers
+        if (rawHeaders && typeof rawHeaders === 'object') {
+          return {
+            kind: 'account',
+            endpoint: resolveMessagesEndpoint(baseUrl, authorization.endpoint || candidate.endpoint),
+            headers: { ...rawHeaders },
+          }
+        }
+      } catch {
+        if (signal?.aborted) throw signal.reason || new Error('aborted')
+      }
+    }
+  }
+
+  if (account && typeof account.resolveToken === 'function') {
+    try {
+      const origin = account.inferenceOrigin || 'https://api.deepseek.com'
+      const endpoint = resolveMessagesEndpoint(origin)
+      const token = normalizeCredentialValue(await account.resolveToken(endpoint))
+      if (token) {
+        return {
+          kind: 'account',
+          endpoint,
+          headers: { 'x-dsh-auth-token': token },
+        }
+      }
+    } catch {
+      if (signal?.aborted) throw signal.reason || new Error('aborted')
+    }
+  }
+
+  if (credsStore && typeof credsStore.resolve === 'function') {
+    try {
+      const hit = await credsStore.resolve(apiKeyEnv)
+      const key = normalizeCredentialValue(hit?.value)
+      if (key) {
+        return {
+          kind: 'api-key',
+          endpoint: resolveMessagesEndpoint(baseUrl),
+          headers: { 'x-api-key': key },
+        }
+      }
+    } catch {
+      if (signal?.aborted) throw signal.reason || new Error('aborted')
+    }
+  }
+
+  return null
+}
+
+async function* readResponseChunks(res) {
+  const body = res?.body
+  if (!body) {
+    if (typeof res?.text === 'function') {
+      const txt = await res.text()
+      if (txt) yield txt
+    }
+    return
+  }
+  const decoder = new TextDecoder('utf-8')
+  if (typeof body.getReader === 'function') {
+    const reader = body.getReader()
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value !== undefined) {
+          yield typeof value === 'string' ? value : decoder.decode(value, { stream: true })
+        }
+      }
+      const tail = decoder.decode()
+      if (tail) yield tail
+    } finally {
+      reader.releaseLock?.()
+    }
+    return
+  }
+  if (typeof body[Symbol.asyncIterator] === 'function') {
+    for await (const chunk of body) {
+      yield typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
+    }
+    const tail = decoder.decode()
+    if (tail) yield tail
+  }
+}
+
+async function parseMessagesSseResponse(res, { onThinkingDelta = null, signal = null } = {}) {
+  let buffer = ''
+  let eventName = ''
+  let dataLines = []
+  let text = ''
+  let reasoningChars = 0
+  let stopReason = null
+  let outputTokens = null
+
+  const flushEvent = () => {
+    const currentEvent = eventName
+    const rawData = dataLines.join('\n').trim()
+    eventName = ''
+    dataLines = []
+    if (!rawData || rawData === '[DONE]') return
+    let payload
+    try {
+      payload = JSON.parse(rawData)
+    } catch {
+      return
+    }
+    const type = payload?.type || currentEvent
+    if (type === 'content_block_delta') {
+      const delta = payload.delta
+      if (delta?.type === 'thinking_delta' && typeof delta.thinking === 'string') {
+        reasoningChars += delta.thinking.length
+        if (typeof onThinkingDelta === 'function') onThinkingDelta(delta.thinking)
+      } else if (delta?.type === 'text_delta' && typeof delta.text === 'string') {
+        text += delta.text
+      }
+    } else if (type === 'message_delta') {
+      if (payload.delta?.stop_reason != null) stopReason = payload.delta.stop_reason
+      if (Number.isFinite(payload.usage?.output_tokens)) outputTokens = payload.usage.output_tokens
+    } else if (type === 'message_start') {
+      if (Number.isFinite(payload.message?.usage?.output_tokens)) {
+        outputTokens = payload.message.usage.output_tokens
+      }
+    } else if (type === 'error') {
+      const msg = payload.error?.message || payload.message || JSON.stringify(payload)
+      throw new Error(`DeepSeek Messages API error: ${msg}`)
+    }
+  }
+
+  const processLine = (rawLine) => {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+    if (line === '') {
+      flushEvent()
+      return
+    }
+    if (line.startsWith(':')) return
+    if (line.startsWith('event:')) {
+      eventName = line.slice(6).trim()
+    } else if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).trimStart())
+    }
+  }
+
+  for await (const chunk of readResponseChunks(res)) {
+    signal?.throwIfAborted?.()
+    buffer += chunk
+    let idx = buffer.indexOf('\n')
+    while (idx >= 0) {
+      processLine(buffer.slice(0, idx))
+      buffer = buffer.slice(idx + 1)
+      idx = buffer.indexOf('\n')
+    }
+  }
+  if (buffer.length > 0) processLine(buffer)
+  flushEvent()
+
+  if (!text.trim()) {
+    throw createEmptyModelError({
+      finishReason: stopReason,
+      reasoningChars,
+      completionTokens: outputTokens,
+    })
+  }
+  return text
 }
 
 /**
@@ -265,11 +527,36 @@ export function readLocalDshCredentialsKey(envName = 'DEEPSEEK_API_KEY') {
 }
 
 export class DeepSeekBrain {
+  #chatOnlyOrigins = new Set()
+  #lastTransport = null
+
   constructor({ ctx = null, config, modelFn = null, fetchImpl = globalThis.fetch } = {}) {
     this.ctx = ctx
     this.config = config
     this.modelFn = modelFn
     this.fetchImpl = fetchImpl
+  }
+
+  get lastTransport() {
+    return this.#lastTransport
+  }
+
+  #getApiProtocol() {
+    return this.config?.apiProtocol || 'auto'
+  }
+
+  #shouldTryMessages(selected, endpointHint = '') {
+    const proto = this.#getApiProtocol()
+    if (proto === 'chat-completions') return false
+    if (proto === 'messages') return true
+    const target = endpointHint || selected.endpoint || selected.baseUrl || ''
+    const origin = getOrigin(target)
+    if (origin && this.#chatOnlyOrigins.has(origin)) return false
+    if (isMessagesLikeUrl(target) || isMessagesLikeUrl(selected.baseUrl)) return true
+    if (selected.channel === 'dsh-deepseek-vision' && getHostname(target) === 'api.deepseek.com') {
+      return true
+    }
+    return false
   }
 
   _hasDshDeepSeekServices() {
@@ -344,7 +631,35 @@ export class DeepSeekBrain {
   }
 
   async #dispatchWithSelected(selected, userText, frame, signal, opts = {}) {
+    const proto = this.#getApiProtocol()
     if (selected.channel === 'dsh-deepseek-vision') {
+      if (this.#shouldTryMessages(selected, selected.baseUrl)) {
+        const msgCred = await resolveDshDeepSeekMessagesCredential(this.ctx, selected.baseUrl, signal)
+        if (msgCred && (proto === 'messages' || this.#shouldTryMessages(selected, msgCred.endpoint))) {
+          try {
+            const text = await this.#callMessagesApi(
+              {
+                baseUrl: selected.baseUrl,
+                endpoint: msgCred.endpoint,
+                headers: msgCred.headers,
+                model: selected.model,
+              },
+              userText,
+              frame,
+              signal,
+              { ...opts, allowFallback: proto !== 'messages' },
+            )
+            this.#lastTransport = 'messages'
+            return { text, warnings: [], channel: 'dsh-deepseek-vision', model: selected.model, transport: 'messages' }
+          } catch (err) {
+            if (err?.code === 'MESSAGES_FALLBACK' && proto !== 'messages') {
+              if (err.origin) this.#chatOnlyOrigins.add(err.origin)
+            } else {
+              throw err
+            }
+          }
+        }
+      }
       const cred = await resolveDshDeepSeekCredential(this.ctx, selected.baseUrl, signal)
       if (cred) {
         const text = await this.#callOpenAiCompatible(
@@ -359,32 +674,58 @@ export class DeepSeekBrain {
           signal,
           opts,
         )
-        return { text, warnings: [], channel: 'dsh-deepseek-vision', model: selected.model }
+        this.#lastTransport = 'chat-completions'
+        return { text, warnings: [], channel: 'dsh-deepseek-vision', model: selected.model, transport: 'chat-completions' }
       }
       if (selected.fallbackHostRoute) {
         const out = await this.#callHost(selected.fallbackHostRoute, userText, frame, signal, opts)
+        this.#lastTransport = 'host'
         return {
           text: out.text,
           warnings: out.warnings,
           channel: 'host',
           model: `${selected.fallbackHostRoute.provider}:${selected.fallbackHostRoute.model}`,
+          transport: 'host',
         }
       }
       throw new Error('No DeepSeek credentials found: sign in to DeepSeek or set DEEPSEEK_API_KEY')
     }
     if (selected.channel === 'host') {
       const out = await this.#callHost(selected.route, userText, frame, signal, opts)
-      return { text: out.text, warnings: out.warnings, channel: 'host', model: selected.model }
+      this.#lastTransport = 'host'
+      return { text: out.text, warnings: out.warnings, channel: 'host', model: selected.model, transport: 'host' }
+    }
+    if (this.#shouldTryMessages(selected, selected.endpoint || selected.baseUrl)) {
+      try {
+        const text = await this.#callMessagesApi(
+          selected,
+          userText,
+          frame,
+          signal,
+          { ...opts, allowFallback: proto !== 'messages' },
+        )
+        this.#lastTransport = 'messages'
+        return { text, warnings: [], channel: selected.channel, model: selected.model, transport: 'messages' }
+      } catch (err) {
+        if (err?.code === 'MESSAGES_FALLBACK' && proto !== 'messages') {
+          if (err.origin) this.#chatOnlyOrigins.add(err.origin)
+        } else {
+          throw err
+        }
+      }
     }
     const text = await this.#callOpenAiCompatible(selected, userText, frame, signal, opts)
-    return { text, warnings: [], channel: selected.channel, model: selected.model }
+    this.#lastTransport = 'chat-completions'
+    return { text, warnings: [], channel: selected.channel, model: selected.model, transport: 'chat-completions' }
   }
 
-  async #runWithRetries(selected, baseUserText, frame, signal, { systemPrompt, mimeType, reasoningEffort, normalize }) {
+  async #runWithRetries(selected, baseUserText, frame, signal, { systemPrompt, mimeType, reasoningEffort, thinkingMode, maxTokens, onThinkingDelta, normalize }) {
+    const initialMaxTokens = Number.isInteger(maxTokens) && maxTokens > 0 ? maxTokens : DEFAULT_MAX_TOKENS
+    const retryMaxTokens = Math.max(initialMaxTokens, RETRY_MIN_MAX_TOKENS)
     const attempts = [
-      { maxTokens: 4096, reasoningEffort, thinkingMode: undefined, userText: baseUserText },
-      { maxTokens: 8192, reasoningEffort: undefined, thinkingMode: 'disabled', userText: `${baseUserText}\n${EMPTY_RESPONSE_HINT}` },
-      { maxTokens: 8192, reasoningEffort: undefined, thinkingMode: undefined, userText: `${baseUserText}\n${EMPTY_RESPONSE_HINT}` },
+      { maxTokens: initialMaxTokens, reasoningEffort, thinkingMode, userText: baseUserText },
+      { maxTokens: retryMaxTokens, reasoningEffort: undefined, thinkingMode: 'disabled', userText: `${baseUserText}\n${EMPTY_RESPONSE_HINT}` },
+      { maxTokens: retryMaxTokens, reasoningEffort: undefined, thinkingMode: undefined, userText: `${baseUserText}\n${EMPTY_RESPONSE_HINT}` },
     ]
     let lastErr = null
     const allWarnings = []
@@ -398,6 +739,7 @@ export class DeepSeekBrain {
           maxTokens: attempt.maxTokens,
           reasoningEffort: attempt.reasoningEffort,
           thinkingMode: attempt.thinkingMode,
+          onThinkingDelta,
         })
         if (dispatched.warnings?.length) allWarnings.push(...dispatched.warnings)
         const plan = normalize(dispatched.text)
@@ -417,19 +759,49 @@ export class DeepSeekBrain {
     throw lastErr
   }
 
-  async planTurn({ goal, frame, turn = 1, history = [], reasoningEffort, signal } = {}) {
+  async planTurn({
+    goal,
+    frame,
+    turn = 1,
+    history = [],
+    reasoningEffort,
+    thinkingMode,
+    maxTokens,
+    systemPrompt,
+    userTextOverride,
+    onThinkingDelta,
+    signal,
+  } = {}) {
     const startedAt = performance.now()
     const selected = this.selectChannel()
-    const userText = JSON.stringify({
-      goal,
-      turn,
-      coordSpace: this.config.coordSpace,
-      frame: frame ? { width: frame.width, height: frame.height, seq: frame.seq } : null,
-      history: history.slice(-6),
-    })
+    const effectiveSystemPrompt = typeof systemPrompt === 'string' && systemPrompt.length > 0
+      ? systemPrompt
+      : SYSTEM_PROMPT
+    const userText = (userTextOverride !== undefined && userTextOverride !== null)
+      ? String(userTextOverride)
+      : JSON.stringify({
+          goal,
+          turn,
+          coordSpace: this.config.coordSpace,
+          frame: frame ? { width: frame.width, height: frame.height, seq: frame.seq } : null,
+          history: history.slice(-6),
+        })
 
     if (selected.channel === 'custom') {
-      const res = await this.modelFn({ goal, frame, turn, history, reasoningEffort, systemPrompt: SYSTEM_PROMPT, userText, signal })
+      this.#lastTransport = 'custom'
+      const res = await this.modelFn({
+        goal,
+        frame,
+        turn,
+        history,
+        reasoningEffort,
+        thinkingMode,
+        maxTokens,
+        systemPrompt: effectiveSystemPrompt,
+        userText,
+        onThinkingDelta,
+        signal,
+      })
       const plan = normalizePlan(res, this.config.maxActionsPerTurn)
       return {
         ...plan,
@@ -441,9 +813,12 @@ export class DeepSeekBrain {
     }
 
     const result = await this.#runWithRetries(selected, userText, frame, signal, {
-      systemPrompt: SYSTEM_PROMPT,
+      systemPrompt: effectiveSystemPrompt,
       mimeType: 'image/jpeg',
       reasoningEffort,
+      thinkingMode,
+      maxTokens,
+      onThinkingDelta,
       normalize: text => normalizePlan(text, this.config.maxActionsPerTurn),
     })
     return {
@@ -498,6 +873,7 @@ export class DeepSeekBrain {
     })
 
     if (selected.channel === 'custom') {
+      this.#lastTransport = 'custom'
       const res = await this.modelFn({
         kind: 'phone',
         goal,
@@ -533,7 +909,7 @@ export class DeepSeekBrain {
     }
   }
 
-  async #callHost(route, userText, frame, signal, { systemPrompt = SYSTEM_PROMPT, mimeType = 'image/jpeg', maxTokens = 4096, reasoningEffort, thinkingMode } = {}) {
+  async #callHost(route, userText, frame, signal, { systemPrompt = SYSTEM_PROMPT, mimeType = 'image/jpeg', maxTokens = DEFAULT_MAX_TOKENS, reasoningEffort, thinkingMode } = {}) {
     const warnings = []
     const effectiveEffort = thinkingMode === 'disabled'
       ? 'off'
@@ -582,7 +958,143 @@ export class DeepSeekBrain {
     }
   }
 
-  async #callOpenAiCompatible(selected, userText, frame, signal, { systemPrompt = SYSTEM_PROMPT, mimeType = 'image/jpeg', maxTokens = 4096, reasoningEffort, thinkingMode } = {}) {
+  async #callMessagesApi(
+    selected,
+    userText,
+    frame,
+    signal,
+    {
+      systemPrompt = SYSTEM_PROMPT,
+      mimeType = 'image/jpeg',
+      maxTokens = DEFAULT_MAX_TOKENS,
+      reasoningEffort,
+      thinkingMode,
+      onThinkingDelta = null,
+      allowFallback = true,
+    } = {},
+  ) {
+    const actualMime = frame?.mimeType || mimeType
+    const content = frame?.base64
+      ? [
+          { type: 'image', source: { type: 'base64', media_type: actualMime, data: frame.base64 } },
+          { type: 'text', text: userText },
+        ]
+      : [{ type: 'text', text: userText }]
+
+    const endpoint = resolveMessagesEndpoint(selected.baseUrl, selected.endpoint)
+    const origin = getOrigin(endpoint)
+    const headers = {
+      'content-type': 'application/json',
+      accept: 'text/event-stream',
+      'anthropic-version': ANTHROPIC_VERSION,
+      ...(selected.headers || {}),
+    }
+    if (!selected.headers && selected.apiKey) {
+      headers['x-api-key'] = selected.apiKey
+    }
+
+    const body = {
+      model: selected.model,
+      max_tokens: maxTokens,
+      stream: true,
+      system: systemPrompt,
+      messages: [{ role: 'user', content }],
+    }
+
+    if (thinkingMode === 'disabled' || reasoningEffort === 'off') {
+      body.thinking = { type: 'disabled' }
+      body.temperature = 0.1
+    } else if (thinkingMode === 'enabled') {
+      body.thinking = { type: 'enabled' }
+      if (reasoningEffort === 'max' || reasoningEffort === 'xhigh') {
+        body.output_config = { effort: 'max' }
+      } else if (reasoningEffort === 'high') {
+        body.output_config = { effort: 'high' }
+      } else if (reasoningEffort === 'low' || reasoningEffort === 'medium') {
+        body.output_config = { effort: 'low' }
+      }
+    } else if (reasoningEffort === 'max' || reasoningEffort === 'xhigh') {
+      body.thinking = { type: 'enabled' }
+      body.output_config = { effort: 'max' }
+    } else if (reasoningEffort === 'high') {
+      body.thinking = { type: 'enabled' }
+      body.output_config = { effort: 'high' }
+    } else if (reasoningEffort === 'low' || reasoningEffort === 'medium') {
+      body.thinking = { type: 'enabled' }
+      body.output_config = { effort: 'low' }
+    } else {
+      body.temperature = 0.1
+    }
+
+    const res = await this.fetchImpl(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal,
+    })
+
+    if (!res.ok) {
+      if (allowFallback && MESSAGES_FALLBACK_STATUSES.has(res.status)) {
+        throw new MessagesFallbackError(`Messages API HTTP ${res.status}`, { status: res.status, origin })
+      }
+      const errBody = await res.text().catch(() => '')
+      throw new Error(`DeepSeek Messages API HTTP ${res.status}: ${errBody.slice(0, 300)}`)
+    }
+
+    const contentType = String(res.headers?.get?.('content-type') || '').toLowerCase()
+    const isSse = contentType.includes('text/event-stream')
+
+    if (!isSse && allowFallback && typeof res.json === 'function' && (!res.body || contentType.includes('application/json'))) {
+      let json = null
+      try {
+        json = await res.json()
+      } catch {
+        json = null
+      }
+      if (json && Array.isArray(json.choices)) {
+        throw new MessagesFallbackError('Messages API returned chat-completions JSON instead of SSE', { origin })
+      }
+      if (json && Array.isArray(json.content)) {
+        const text = json.content
+          .filter(b => b?.type === 'text' && typeof b.text === 'string')
+          .map(b => b.text)
+          .join('')
+        if (!text.trim()) {
+          throw createEmptyModelError({
+            finishReason: json.stop_reason ?? null,
+            reasoningChars: 0,
+            completionTokens: Number.isFinite(json?.usage?.output_tokens) ? json.usage.output_tokens : null,
+          })
+        }
+        return text
+      }
+    }
+
+    if (!res.body && typeof res.text !== 'function' && typeof res.json === 'function') {
+      const json = await res.json()
+      if (allowFallback && json && Array.isArray(json.choices)) {
+        throw new MessagesFallbackError('Messages API returned chat-completions JSON instead of SSE', { origin })
+      }
+      if (json && Array.isArray(json.content)) {
+        const text = json.content
+          .filter(b => b?.type === 'text' && typeof b.text === 'string')
+          .map(b => b.text)
+          .join('')
+        if (!text.trim()) {
+          throw createEmptyModelError({
+            finishReason: json.stop_reason ?? null,
+            reasoningChars: 0,
+            completionTokens: Number.isFinite(json?.usage?.output_tokens) ? json.usage.output_tokens : null,
+          })
+        }
+        return text
+      }
+    }
+
+    return parseMessagesSseResponse(res, { onThinkingDelta, signal })
+  }
+
+  async #callOpenAiCompatible(selected, userText, frame, signal, { systemPrompt = SYSTEM_PROMPT, mimeType = 'image/jpeg', maxTokens = DEFAULT_MAX_TOKENS, reasoningEffort, thinkingMode } = {}) {
     const actualMime = frame?.mimeType || mimeType
     const content = frame?.base64
       ? [
@@ -607,8 +1119,12 @@ export class DeepSeekBrain {
     const extras = {}
     if (thinkingMode === 'disabled' || reasoningEffort === 'off') {
       extras.thinking = { type: 'disabled' }
+    } else if (reasoningEffort === 'max' || reasoningEffort === 'xhigh') {
+      extras.reasoning_effort = 'high'
     } else if (typeof reasoningEffort === 'string' && VALID_REASONING_EFFORTS.has(reasoningEffort)) {
       extras.reasoning_effort = reasoningEffort
+    } else if (thinkingMode === 'enabled') {
+      extras.thinking = { type: 'enabled' }
     }
     const hasExtras = Object.keys(extras).length > 0
 
@@ -623,6 +1139,14 @@ export class DeepSeekBrain {
         method: 'POST',
         headers,
         body: JSON.stringify(baseBody),
+        signal,
+      })
+    }
+    if (!res.ok && res.status === 400 && maxTokens > DEFAULT_MAX_TOKENS) {
+      res = await this.fetchImpl(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ...baseBody, max_tokens: DEFAULT_MAX_TOKENS }),
         signal,
       })
     }

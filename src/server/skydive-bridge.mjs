@@ -1,12 +1,21 @@
 import { randomUUID } from 'node:crypto'
 import http from 'node:http'
 import { RTCPeerConnection, useH264, useOPUS } from 'werift'
+import { extractUiHints, WorkingMemory } from '../brain/context-manager.mjs'
 import { DeepSeekBrain } from '../brain/deepseek-brain.mjs'
+import { DualBrainController } from '../brain/dual-brain.mjs'
 import { validateConfig } from '../config.mjs'
-import { decodeH264KeyframeToJpeg, FrameStore, resolveFfmpegPath } from '../media/frame-decoder.mjs'
+import {
+  decodeH264KeyframeToJpeg,
+  FrameStore,
+  PersistentH264Decoder,
+  resolveFfmpegPath,
+} from '../media/frame-decoder.mjs'
+import { StagnationTracker } from '../media/frame-diff.mjs'
 import { H264Depacketizer } from '../media/h264-depacketizer.mjs'
 import {
   applySafetyPolicy,
+  buildClearAnnotations,
   buildComputerCommands,
   buildError,
   buildHandshakeResponse,
@@ -14,6 +23,9 @@ import {
   buildSafetyFinished,
   buildSessionClosed,
   buildSessionCreated,
+  buildStatusLabel,
+  buildTaskActivate,
+  buildTaskFinish,
   compileActionToSkydiveCommand,
   hasValidH264VideoAnswer,
   isTerminalCommand,
@@ -110,6 +122,13 @@ export class SkydiveBridgeServer {
     commandsSent: 0,
     commandAcks: 0,
     errors: 0,
+    system1Turns: 0,
+    system2Turns: 0,
+    escalations: 0,
+    stagnations: 0,
+    totalDecodeMs: 0,
+    totalSystem1Ms: 0,
+    totalSystem2Ms: 0,
     lastDecodeMs: null,
     lastModelMs: null,
     lastFrameDims: null,
@@ -153,6 +172,15 @@ export class SkydiveBridgeServer {
     } catch (err) {
       routeInfo = { channel: 'unavailable', error: err.message }
     }
+    const avgDecodeMs = this.#stats.keyframesDecoded > 0
+      ? Math.round((this.#stats.totalDecodeMs / this.#stats.keyframesDecoded) * 100) / 100
+      : null
+    const avgSystem1Ms = this.#stats.system1Turns > 0
+      ? Math.round((this.#stats.totalSystem1Ms / this.#stats.system1Turns) * 100) / 100
+      : null
+    const avgSystem2Ms = this.#stats.system2Turns > 0
+      ? Math.round((this.#stats.totalSystem2Ms / this.#stats.system2Turns) * 100) / 100
+      : null
     return {
       running: this.running,
       url: this.url,
@@ -162,10 +190,26 @@ export class SkydiveBridgeServer {
       route: routeInfo,
       safetyMode: this.config.safetyMode,
       coordSpace: this.config.coordSpace,
-      stats: { ...this.#stats },
+      decoderMode: this.config.decoderMode,
+      apiTransport: this.brain.lastTransport || 'unknown',
+      system1Turns: this.#stats.system1Turns,
+      system2Turns: this.#stats.system2Turns,
+      escalations: this.#stats.escalations,
+      stagnations: this.#stats.stagnations,
+      avgSystem1Ms,
+      avgSystem2Ms,
+      avgDecodeMs,
+      stats: {
+        ...this.#stats,
+        avgDecodeMs,
+        avgSystem1Ms,
+        avgSystem2Ms,
+      },
       sessions: Array.from(this.#sessions.values()).map(s => ({
         id: s.id,
         model: s.model,
+        speed: s.speed,
+        decoderMode: s.decoderMode,
         dcOpen: Boolean(s.dc && s.dc.readyState === 'open'),
         framesReceived: s.framesReceived,
         keyframesDecoded: s.keyframesDecoded,
@@ -253,7 +297,7 @@ export class SkydiveBridgeServer {
     sendJson(res, 404, { error: { code: 'not_found', message: `${req.method} ${reqUrl.pathname}` } })
   }
 
-  async #createWebRtcSession({ offerSdp, model, computer }) {
+  async #createWebRtcSession({ offerSdp, model, computer, speed = 'fast', reasoningEffort = 'low', drawingSupported = [], commandExtensions = [] }) {
     const sessionId = `sd_${randomUUID().replaceAll('-', '').slice(0, 16)}`
     const pc = new RTCPeerConnection({
       codecs: {
@@ -266,16 +310,27 @@ export class SkydiveBridgeServer {
       id: sessionId,
       model: model || this.config.model,
       computer,
+      speed,
+      reasoningEffort,
+      drawingSupported,
+      commandExtensions,
+      decoderMode: this.config.decoderMode,
       pc,
       dc: null,
       answerSdp: '',
       frames: new FrameStore(),
+      memory: null,
+      stagnation: new StagnationTracker({ stuckThreshold: 2 }),
+      dualBrain: null,
+      streamDecoder: null,
       videoReceiver: null,
       videoSsrc: null,
       depacketizer: null,
       decoding: false,
       pendingDecodeUnit: null,
       batchSeq: 0,
+      taskSeq: 0,
+      activeHudLabel: false,
       turns: 0,
       framesReceived: 0,
       keyframesDecoded: 0,
@@ -295,7 +350,25 @@ export class SkydiveBridgeServer {
     }
     session.requestKeyframe = requestKeyframe
 
-    const processDecode = async (unit) => {
+    const recordDecodedFrame = (decoded) => {
+      if (session.closed) return
+      const stored = session.frames.update(decoded)
+      session.keyframesDecoded += 1
+      this.#stats.keyframesDecoded += 1
+      this.#stats.totalDecodeMs += decoded.decodeMs || 0
+      this.#stats.lastDecodeMs = decoded.decodeMs
+      this.#stats.lastFrameDims = { width: decoded.width, height: decoded.height }
+      this.#emit({
+        type: 'frame.decoded',
+        sessionId: session.id,
+        seq: stored.seq,
+        width: stored.width,
+        height: stored.height,
+        decodeMs: stored.decodeMs,
+      })
+    }
+
+    const processDecodeOneshot = async (unit) => {
       if (session.closed) return
       if (session.decoding) {
         if (unit.isKeyframe) session.pendingDecodeUnit = unit
@@ -307,20 +380,7 @@ export class SkydiveBridgeServer {
           ffmpegPath: this.ffmpegPath,
           timeoutMs: 4000,
         })
-        if (session.closed) return
-        const stored = session.frames.update(decoded)
-        session.keyframesDecoded += 1
-        this.#stats.keyframesDecoded += 1
-        this.#stats.lastDecodeMs = decoded.decodeMs
-        this.#stats.lastFrameDims = { width: decoded.width, height: decoded.height }
-        this.#emit({
-          type: 'frame.decoded',
-          sessionId: session.id,
-          seq: stored.seq,
-          width: stored.width,
-          height: stored.height,
-          decodeMs: stored.decodeMs,
-        })
+        recordDecodedFrame(decoded)
       } catch (err) {
         session.lastError = err.message
         this.#stats.errors += 1
@@ -330,16 +390,59 @@ export class SkydiveBridgeServer {
         const queued = session.pendingDecodeUnit
         session.pendingDecodeUnit = null
         if (queued && !session.closed) {
-          processDecode(queued)
+          processDecodeOneshot(queued)
         }
       }
     }
 
+    if (this.config.decoderMode === 'stream' && this.ffmpegPath) {
+      session.streamDecoder = new PersistentH264Decoder({
+        ffmpegPath: this.ffmpegPath,
+        maxWidth: speed === 'ultrafast' ? 720 : 1056,
+        quality: 5,
+        onFrame: decoded => recordDecodedFrame(decoded),
+        onError: err => {
+          session.lastError = err?.message || String(err)
+          this.#stats.errors += 1
+          this.#emit({ type: 'frame.decode_error', sessionId: session.id, error: session.lastError })
+        },
+        onNeedKeyframe: () => requestKeyframe(),
+      })
+    } else if (this.config.decoderMode === 'stream') {
+      session.decoderMode = 'oneshot'
+    }
+
+    session.dualBrain = new DualBrainController({
+      brain: this.brain,
+      config: this.config,
+      onBrainMode: info => {
+        this.#emit({ type: 'brain.mode', sessionId: session.id, ...info })
+        if (info?.escalated) {
+          this.#stats.escalations += 1
+          this.#sendHudLabel(session, '深度思考中...')
+        }
+      },
+    })
+
     session.depacketizer = new H264Depacketizer(unit => {
       session.framesReceived += 1
       this.#stats.framesReceived += 1
+      if (session.streamDecoder) {
+        try {
+          session.streamDecoder.pushAccessUnit(unit.annexB, {
+            isKeyframe: unit.isKeyframe,
+            hasSps: unit.hasSps,
+            hasPps: unit.hasPps,
+          })
+          return
+        } catch (err) {
+          session.lastError = err.message
+          this.#stats.errors += 1
+          this.#emit({ type: 'frame.decode_error', sessionId: session.id, error: err.message })
+        }
+      }
       if (unit.isKeyframe && (unit.hasSps && unit.hasPps || session.frames.latest)) {
-        processDecode(unit)
+        processDecodeOneshot(unit)
       } else if (unit.isKeyframe && !session.frames.latest) {
         // Need SPS/PPS before decoding IDR
         requestKeyframe()
@@ -424,6 +527,47 @@ export class SkydiveBridgeServer {
     }
   }
 
+  #sendHudLabel(session, text) {
+    if (!session.drawingSupported?.length || !session.drawingSupported.includes('label')) return false
+    session.batchSeq += 1
+    session.activeHudLabel = true
+    const payload = buildComputerCommands({
+      batchSeq: session.batchSeq,
+      commands: [{
+        commandId: `hud_${session.batchSeq}`,
+        command: buildStatusLabel('dsh_think_hud', text, { x: 40, y: 60, color: '#3b82f6' }),
+      }],
+    })
+    return this.#sendDc(session, payload)
+  }
+
+  #clearHudLabel(session) {
+    if (!session.activeHudLabel) return false
+    session.activeHudLabel = false
+    if (!session.drawingSupported?.length) return false
+    session.batchSeq += 1
+    const payload = buildComputerCommands({
+      batchSeq: session.batchSeq,
+      commands: [{
+        commandId: `clr_${session.batchSeq}`,
+        command: buildClearAnnotations(),
+      }],
+    })
+    return this.#sendDc(session, payload)
+  }
+
+  #sendTaskActivate(session, taskId, title) {
+    if (!session.drawingSupported?.length) return false
+    session.batchSeq += 1
+    return this.#sendDc(session, buildTaskActivate(taskId, title, { batchSeq: session.batchSeq }))
+  }
+
+  #sendTaskFinish(session, taskId, title) {
+    if (!session.drawingSupported?.length) return false
+    session.batchSeq += 1
+    return this.#sendDc(session, buildTaskFinish(taskId, title, { batchSeq: session.batchSeq }))
+  }
+
   async #handleClientMessage(session, rawText) {
     const event = parseClientEvent(rawText)
     this.#emit({ type: 'client.event', sessionId: session.id, eventType: event.type })
@@ -442,14 +586,21 @@ export class SkydiveBridgeServer {
     }
 
     if (event.type === 'input.text.append') {
-      const goal = event.text.trim()
-      if (!goal) return
+      const rawGoal = event.text.trim()
+      if (!rawGoal) return
+      const { cleanGoal, uiHints } = extractUiHints(rawGoal)
+      if (!session.memory) {
+        session.memory = new WorkingMemory({ goal: cleanGoal || rawGoal, uiHints })
+      } else {
+        session.memory.steer(rawGoal)
+      }
+      session.stagnation?.reset?.()
       // Cancel any running turn loop before starting the new user goal.
       session.activeAbort?.abort(new Error('Superseded by new user instruction'))
       const abort = new AbortController()
       session.activeAbort = abort
       this.#sendDc(session, buildInputAccepted())
-      this.#runGoalLoop(session, goal, abort.signal).catch(err => {
+      this.#runGoalLoop(session, cleanGoal || rawGoal, uiHints, abort.signal).catch(err => {
         if (abort.signal.aborted || session.closed) return
         session.lastError = err.message
         this.#stats.errors += 1
@@ -490,13 +641,24 @@ export class SkydiveBridgeServer {
     })
   }
 
-  async #runGoalLoop(session, goal, signal) {
+  async #runGoalLoop(session, goal, uiHints, signal) {
     const history = []
     let lastFrameSeq = 0
+    let lastTurnFailed = false
+    let stagnation = null
+    session.taskSeq += 1
+    const taskId = `task_${session.taskSeq}`
+    this.#sendTaskActivate(session, taskId, goal.slice(0, 60))
+
+    const rawEffort = typeof session.computer?.reasoning_effort === 'string'
+      ? session.computer.reasoning_effort
+      : session.reasoningEffort
 
     for (let turn = 1; turn <= this.config.maxTurns; turn++) {
       signal.throwIfAborted()
-      session.requestKeyframe()
+      if (!session.streamDecoder || turn === 1) {
+        session.requestKeyframe()
+      }
       const frame = await session.frames.waitForFrame({
         afterSeq: turn === 1 ? 0 : lastFrameSeq,
         timeoutMs: this.config.frameWaitMs,
@@ -505,11 +667,44 @@ export class SkydiveBridgeServer {
       signal.throwIfAborted()
       lastFrameSeq = frame.seq
 
-      const reasoningEffort = typeof session.computer?.reasoning_effort === 'string'
-        ? session.computer.reasoning_effort
-        : undefined
-      const plan = await this.brain.planTurn({ goal, frame, turn, history, reasoningEffort, signal })
+      let plan
+      if (this.brain.modelFn) {
+        plan = await this.brain.planTurn({
+          goal,
+          frame,
+          turn,
+          history,
+          reasoningEffort: rawEffort,
+          signal,
+        })
+        plan.brainMode = 'system1'
+        this.#stats.system1Turns += 1
+        this.#stats.totalSystem1Ms += plan.latencyMs || 0
+      } else {
+        plan = await session.dualBrain.planStep({
+          memory: session.memory,
+          frame,
+          turn,
+          speed: session.speed,
+          reasoningEffort: session.reasoningEffort,
+          stagnation,
+          lastTurnFailed,
+          uiHints,
+          onThinkingDelta: delta => {
+            this.#emit({ type: 'brain.thinking', sessionId: session.id, turn, delta })
+          },
+          signal,
+        })
+        if (plan.brainMode === 'system2') {
+          this.#stats.system2Turns += 1
+          this.#stats.totalSystem2Ms += plan.latencyMs || 0
+        } else {
+          this.#stats.system1Turns += 1
+          this.#stats.totalSystem1Ms += plan.latencyMs || 0
+        }
+      }
       signal.throwIfAborted()
+      this.#clearHudLabel(session)
       session.turns += 1
       this.#stats.turnsExecuted += 1
       this.#stats.lastModelMs = plan.latencyMs
@@ -519,7 +714,9 @@ export class SkydiveBridgeServer {
       const compiled = safeActions.map(a => compileActionToSkydiveCommand(a, frameDims, this.config.coordSpace))
 
       if (compiled.length === 0) {
-        this.#sendDc(session, buildSafetyFinished('completed', plan.thought || 'no actions'))
+        const explanation = plan.thought || 'no actions'
+        this.#sendTaskFinish(session, taskId, explanation)
+        this.#sendDc(session, buildSafetyFinished('completed', explanation))
         return
       }
 
@@ -544,6 +741,7 @@ export class SkydiveBridgeServer {
         batchSeq,
         commands: commandEntries,
         thought: plan.thought,
+        brainMode: plan.brainMode,
         modelMs: plan.latencyMs,
         frameDims,
       })
@@ -553,23 +751,70 @@ export class SkydiveBridgeServer {
         commandEntries.map(e => e.commandId),
         signal,
       )
+      const actionFailed = acks.some(a => a.status && a.status !== 'succeeded')
+      lastTurnFailed = actionFailed
+      const hitTerminal = compiled.some(isTerminalCommand)
+      if (hitTerminal || !plan.continue) {
+        const hasTaskFinish = compiled.some(c => c.type === 'computer.task.finish')
+        if (!hasTaskFinish) {
+          this.#sendTaskFinish(session, taskId, plan.thought || '完成')
+        }
+        session.memory?.recordTurn?.({
+          turn,
+          mode: plan.brainMode || 'system1',
+          thought: plan.thought,
+          commands: commandEntries.map(e => e.command.type),
+          acks,
+          screenChanged: true,
+        })
+        this.#emit({ type: 'turn.done', sessionId: session.id, turn, reason: hitTerminal ? 'terminal_command' : 'model_stop' })
+        return
+      }
+
+      const visualWaitMs = session.speed === 'ultrafast' ? 120 : Math.min(220, this.config.settleMs)
+      if (this.config.settleMs > 0 && this.config.settleMs <= 50) {
+        await sleep(this.config.settleMs, signal)
+      } else if (typeof session.frames.waitForVisualChange === 'function' && frame.fingerprint) {
+        await session.frames.waitForVisualChange({
+          baselineFingerprint: frame.fingerprint,
+          afterSeq: lastFrameSeq,
+          timeoutMs: visualWaitMs,
+          minWaitMs: 40,
+          signal,
+        }).catch(() => {})
+      } else if (this.config.settleMs > 0) {
+        await sleep(this.config.settleMs, signal)
+      }
+
+      const nextFp = session.frames.latest?.fingerprint || null
+      const actionKey = commandEntries.map(e => JSON.stringify(e.command)).join('|')
+      stagnation = session.stagnation.observe({
+        fingerprint: nextFp,
+        actionKey,
+        actionFailed,
+      })
+      if (stagnation?.isStuck) {
+        this.#stats.stagnations += 1
+        this.#emit({ type: 'brain.stagnation', sessionId: session.id, turn, ...stagnation })
+      }
+      session.memory?.recordTurn?.({
+        turn,
+        mode: plan.brainMode || 'system1',
+        thought: plan.thought,
+        commands: commandEntries.map(e => e.command.type),
+        acks,
+        screenChanged: stagnation ? stagnation.screenChanged : true,
+      })
       history.push({
         turn,
         thought: plan.thought,
         commands: commandEntries.map(e => e.command.type),
         acks: acks.map(a => ({ id: a.command_id, status: a.status })),
       })
-
-      const hitTerminal = compiled.some(isTerminalCommand)
-      if (hitTerminal || !plan.continue) {
-        this.#emit({ type: 'turn.done', sessionId: session.id, turn, reason: hitTerminal ? 'terminal_command' : 'model_stop' })
-        return
-      }
-      if (this.config.settleMs > 0) {
-        await sleep(this.config.settleMs, signal)
-      }
     }
-    this.#sendDc(session, buildSafetyFinished('max_turns', `Reached maxTurns=${this.config.maxTurns}`))
+    const maxMsg = `Reached maxTurns=${this.config.maxTurns}`
+    this.#sendTaskFinish(session, taskId, maxMsg)
+    this.#sendDc(session, buildSafetyFinished('max_turns', maxMsg))
   }
 
   async #closeSession(session, reason = 'normal') {
@@ -577,6 +822,8 @@ export class SkydiveBridgeServer {
     session.closed = true
     this.#sessions.delete(session.id)
     session.activeAbort?.abort(new Error(`Session closed: ${reason}`))
+    try { session.streamDecoder?.close?.() } catch {}
+    session.streamDecoder = null
     for (const resolver of session.pendingAcks.values()) {
       try { resolver({ status: 'cancelled' }) } catch {}
     }

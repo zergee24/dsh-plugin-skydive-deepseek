@@ -91,12 +91,22 @@ export function buildPanelView(bridgeStatus, phoneStatus = null) {
   }
 
   // Compact Route-B WebRTC bridge section
+  const s1 = bridgeStatus.system1Turns ?? 0
+  const s2 = bridgeStatus.system2Turns ?? 0
+  const esc = bridgeStatus.escalations ?? 0
+  const avgS1 = bridgeStatus.avgSystem1Ms != null ? `${Math.round(bridgeStatus.avgSystem1Ms)}ms` : '—'
+  const avgS2 = bridgeStatus.avgSystem2Ms != null ? `${Math.round(bridgeStatus.avgSystem2Ms)}ms` : '—'
+  const avgDec = bridgeStatus.avgDecodeMs != null ? `${Math.round(bridgeStatus.avgDecodeMs)}ms` : '—'
   children.push({
     type: 'keyValue',
     items: [
       ['WebRTC 桥 / Route-B', bridgeStatus.running ? '运行中 / Running' : '已停止 / Stopped'],
       ['端点 / sdUrl', bridgeStatus.sdUrl || '—'],
       ['ffmpeg', bridgeStatus.ffmpegPath ? '已就绪 / Ready' : '缺失 / Missing'],
+      ['解码 / Decoder', `${bridgeStatus.decoderMode || 'stream'} · ${bridgeStatus.apiTransport || 'auto'}`],
+      ['快慢脑 / S1/S2', `${s1} / ${s2}`],
+      ['升级 / Escalations', `${esc} (停滞 ${bridgeStatus.stagnations ?? 0})`],
+      ['平均耗时 / Avg', `S1 ${avgS1} · S2 ${avgS2} · 解码 ${avgDec}`],
       ['会话 / 关键帧 / 指令', `${bridgeStatus.activeSessions} / ${bridgeStatus.stats.keyframesDecoded} / ${bridgeStatus.stats.commandsSent}`],
     ],
   })

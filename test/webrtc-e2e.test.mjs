@@ -290,3 +290,199 @@ test('SkydiveBridgeServer emits computer.safety.finished on zero-action turn', a
   assert.equal(safetyFinished.explanation, 'nothing to do')
   assert.deepEqual(seenReasoningEfforts, ['off'])
 })
+
+test('SkydiveBridgeServer v2 E2E: stream decoder, DualBrain S1->S2 escalation, HUD lifecycle, WorkingMemory steer, and /health stats', async () => {
+  const seenRequests = []
+  let callIndex = 0
+  const fetchImpl = async (_url, init) => {
+    const body = JSON.parse(init.body)
+    seenRequests.push(body)
+    callIndex += 1
+    const reply = (jsonObj) => ({
+      ok: true,
+      headers: { get: () => 'application/json' },
+      async json() {
+        return {
+          choices: [{
+            finish_reason: 'stop',
+            message: { content: JSON.stringify(jsonObj) },
+          }],
+        }
+      },
+    })
+    if (callIndex === 1) {
+      // System 1 requests same-turn escalation to System 2
+      return reply({
+        thought: 'need deep think',
+        actions: [],
+        need_deep_think: true,
+        continue: true,
+      })
+    }
+    if (callIndex === 2) {
+      // System 2 saves a fact and finishes goal 1
+      return reply({
+        thought: 'goal 1 done',
+        memory_patch: { phase: 'playing', add_fact: 'board=ready', plan: ['swipe'] },
+        actions: [{ type: 'click', x: 500, y: 500 }],
+        continue: false,
+      })
+    }
+    // Goal 2 (mid-session steer) must still see fact "board=ready" in bounded WorkingMemory!
+    return reply({
+      thought: 'goal 2 done',
+      actions: [],
+      continue: false,
+    })
+  }
+
+  const bridge = new SkydiveBridgeServer({
+    config: {
+      port: 0,
+      decoderMode: 'stream',
+      deepThinkMode: 'auto',
+      apiProtocol: 'chat-completions',
+      channel: 'openai-compatible',
+      apiBaseUrl: 'http://127.0.0.1:9/v1',
+      apiKey: 'sk-test-v2',
+      model: 'deepseek-flash',
+      settleMs: 20,
+      frameWaitMs: 4000,
+    },
+    fetchImpl,
+  })
+  assert.equal(bridge.config.maxTurns, 25)
+  await bridge.start()
+
+  const clientPc = new RTCPeerConnection({
+    codecs: { video: [useH264()], audio: [useOPUS()] },
+  })
+  const receivedEvents = []
+  let streamTimer = null
+  let goal1Done = null
+  let resolveGoal1 = null
+  let goal2Done = null
+  let resolveGoal2 = null
+  goal1Done = new Promise(r => { resolveGoal1 = r })
+  goal2Done = new Promise(r => { resolveGoal2 = r })
+
+  try {
+    const audioTrack = new MediaStreamTrack({ kind: 'audio' })
+    const videoTrack = new MediaStreamTrack({ kind: 'video' })
+    clientPc.addTransceiver(audioTrack, { direction: 'sendrecv' })
+    const videoTransceiver = clientPc.addTransceiver(videoTrack, { direction: 'sendonly' })
+    const dc = clientPc.createDataChannel('skydive_v1')
+
+    const offer = await clientPc.createOffer()
+    await clientPc.setLocalDescription(offer)
+    await waitForIceComplete(clientPc)
+
+    const resp = await fetch(bridge.sdUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        session: { type: 'skydive', model: 'sd-fast', computer: { platform: 'android', reasoning_effort: 'low', drawing: { supported: ['box', 'label'] } } },
+        transport: { type: 'webrtc', sdp: clientPc.localDescription.sdp },
+      }),
+    })
+    assert.equal(resp.status, 201)
+    const handshake = await resp.json()
+
+    const annexB = generateTestH264AnnexB({ width: 360, height: 640, frames: 2 })
+    const payloadType = videoTransceiver.codecs.find(c => c.mimeType.toLowerCase() === 'video/h264')?.payloadType ?? 96
+    let seq = 1
+    let ts = 9000
+    const sendKeyframe = () => {
+      const chunks = packetizeAnnexBToRtp(annexB, { startSeq: seq, timestamp: ts, mtu: 1100 })
+      for (const ch of chunks) {
+        videoTrack.writeRtp(new RtpPacket(new RtpHeader({
+          payloadType,
+          sequenceNumber: ch.sequenceNumber,
+          timestamp: ch.timestamp,
+          ssrc: 0x33445566,
+          marker: ch.marker,
+        }), ch.payload))
+      }
+      seq = (seq + chunks.length) & 0xffff
+      ts = (ts + 9000) >>> 0
+    }
+
+    let taskFinishes = 0
+    dc.stateChanged.subscribe(state => {
+      if (state === 'open') {
+        sendKeyframe()
+        streamTimer = setInterval(sendKeyframe, 200)
+      }
+    })
+    dc.onMessage.subscribe(raw => {
+      const msg = JSON.parse(typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8'))
+      receivedEvents.push(msg)
+      if (msg.type === 'session.created') {
+        dc.send(JSON.stringify({
+          type: 'input.text.append',
+          event_id: 'evt_g1',
+          submission_id: 'sub_g1',
+          text: '打开 2048 [Visible controls, screen: Start, Score]',
+          source: 'typed',
+        }))
+      } else if (msg.type === 'computer.commands') {
+        dc.send(JSON.stringify({
+          type: 'computer.command.results',
+          event_id: `ack_${msg.batch_seq}`,
+          results: msg.updates.map(u => ({ command_id: u.command_id, status: 'succeeded', timestamp: Date.now() / 1000 })),
+        }))
+        if (msg.updates.some(u => u.command.type === 'computer.task.finish')) {
+          taskFinishes += 1
+          if (taskFinishes === 1) resolveGoal1()
+          if (taskFinishes === 2) resolveGoal2()
+        }
+      } else if (msg.type === 'error') {
+        throw new Error(`Unexpected bridge error: ${msg.code} ${msg.message}`)
+      }
+    })
+
+    await clientPc.setRemoteDescription({ type: 'answer', sdp: handshake.transport.sdp })
+    await Promise.race([
+      goal1Done,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('goal 1 timed out')), 12000)),
+    ])
+
+    // Send mid-session steer on same open session
+    dc.send(JSON.stringify({
+      type: 'input.text.append',
+      event_id: 'evt_g2',
+      submission_id: 'sub_g2',
+      text: '继续向上滑',
+      source: 'typed',
+    }))
+    await Promise.race([
+      goal2Done,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('goal 2 timed out')), 12000)),
+    ])
+
+    const allCmdTypes = receivedEvents
+      .filter(e => e.type === 'computer.commands')
+      .flatMap(e => e.updates.map(u => u.command.type))
+    assert.ok(allCmdTypes.includes('computer.task.activate'), 'must emit task.activate')
+    assert.ok(allCmdTypes.includes('computer.label'), 'must emit HUD label on S2 escalation')
+    assert.ok(allCmdTypes.includes('annotations.clear'), 'must clear HUD label after S2')
+    assert.ok(allCmdTypes.includes('computer.task.finish'), 'must emit task.finish')
+
+    // Verify WorkingMemory preserved fact across mid-session steer
+    const goal2Prompt = seenRequests[2].messages[1].content[0].text
+    assert.ok(goal2Prompt.includes('board=ready'), 'mid-session steer must preserve WorkingMemory facts')
+
+    // Verify /health telemetry
+    const health = await fetch(`${bridge.url}/health`).then(r => r.json())
+    assert.equal(health.decoderMode, 'stream')
+    assert.equal(health.apiTransport, 'chat-completions')
+    assert.ok(health.system1Turns >= 1)
+    assert.ok(health.system2Turns >= 1)
+    assert.ok(health.escalations >= 1)
+    assert.ok(health.avgDecodeMs != null)
+  } finally {
+    if (streamTimer) clearInterval(streamTimer)
+    await clientPc.close().catch(() => {})
+    await bridge.stop()
+  }
+})

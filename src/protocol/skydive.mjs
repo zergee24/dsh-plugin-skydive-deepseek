@@ -75,6 +75,8 @@ export function hasValidH264VideoAnswer(answerSdp) {
   return false
 }
 
+const VALID_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh'])
+
 export function parseHandshakeRequest(rawBody) {
   let parsed
   try {
@@ -96,10 +98,28 @@ export function parseHandshakeRequest(rawBody) {
   if (typeof transport.sdp !== 'string' || !transport.sdp.trim()) {
     return { error: 'Missing transport.sdp offer' }
   }
+  const model = typeof session.model === 'string' ? session.model : null
+  const modelLower = (model || '').toLowerCase()
+  const speed = (modelLower.includes('ultrafast') || modelLower.includes('ultra-fast') || modelLower.includes('ultra_fast'))
+    ? 'ultrafast'
+    : 'fast'
+  const computer = session.computer && typeof session.computer === 'object' ? session.computer : {}
+  const rawEffort = typeof computer.reasoning_effort === 'string' ? computer.reasoning_effort.trim().toLowerCase() : ''
+  const reasoningEffort = VALID_REASONING_EFFORTS.has(rawEffort) ? rawEffort : 'low'
+  const drawingSupported = Array.isArray(computer.drawing?.supported)
+    ? computer.drawing.supported.filter(v => typeof v === 'string')
+    : []
+  const commandExtensions = Array.isArray(computer.command_extensions)
+    ? computer.command_extensions.filter(v => typeof v === 'string')
+    : []
   return {
     offerSdp: transport.sdp,
-    model: typeof session.model === 'string' ? session.model : null,
-    computer: session.computer && typeof session.computer === 'object' ? session.computer : {},
+    model,
+    computer,
+    speed,
+    reasoningEffort,
+    drawingSupported,
+    commandExtensions,
   }
 }
 
@@ -137,7 +157,17 @@ export function parseClientEvent(rawJson) {
       return {
         type,
         eventId: typeof root.event_id === 'string' ? root.event_id : null,
-        results: Array.isArray(root.results) ? root.results : [],
+        results: Array.isArray(root.results)
+          ? root.results.map(r => (r && typeof r === 'object'
+              ? {
+                  ...r,
+                  command_id: typeof r.command_id === 'string' ? r.command_id : null,
+                  status: typeof r.status === 'string' ? r.status : null,
+                  ...(r.code !== undefined ? { code: r.code } : {}),
+                  ...(r.timestamp !== undefined ? { timestamp: r.timestamp } : {}),
+                }
+              : r))
+          : [],
       }
     case 'annotations.clear':
       return { type: 'annotations.clear' }
@@ -173,6 +203,50 @@ export function buildComputerCommands({ batchSeq = 1, commands = [], inputVideoC
     batch_seq: batchSeq,
     updates,
   })
+}
+
+export function buildTaskActivate(taskId, title, { batchSeq = 1, inputVideoCaptureNtpMs = Date.now() } = {}) {
+  return buildComputerCommands({
+    batchSeq,
+    inputVideoCaptureNtpMs,
+    commands: [{
+      commandId: `task_act_${batchSeq}`,
+      command: {
+        type: 'computer.task.activate',
+        task_id: String(taskId || `task_${randomUUID().slice(0, 8)}`),
+        title: String(title || '').slice(0, 200),
+      },
+    }],
+  })
+}
+
+export function buildTaskFinish(taskId, title, { batchSeq = 1, inputVideoCaptureNtpMs = Date.now() } = {}) {
+  return buildComputerCommands({
+    batchSeq,
+    inputVideoCaptureNtpMs,
+    commands: [{
+      commandId: `task_fin_${batchSeq}`,
+      command: {
+        type: 'computer.task.finish',
+        task_id: String(taskId || 'task_1'),
+        title: String(title || '完成').slice(0, 200),
+      },
+    }],
+  })
+}
+
+export function buildStatusLabel(id, text, { x = 50, y = 50, color = '#3b82f6' } = {}) {
+  return {
+    type: 'computer.label',
+    id: String(id || `lbl_${randomUUID().slice(0, 8)}`),
+    at: { x: Math.max(0, Math.round(x)), y: Math.max(0, Math.round(y)) },
+    text: String(text || '').slice(0, 512),
+    style: { color, stroke: color },
+  }
+}
+
+export function buildClearAnnotations() {
+  return { type: 'annotations.clear' }
 }
 
 export function buildSafetyFinished(outcome = 'completed', explanation = '') {
