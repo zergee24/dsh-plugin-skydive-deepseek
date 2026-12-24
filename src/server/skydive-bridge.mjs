@@ -126,6 +126,9 @@ export class SkydiveBridgeServer {
     system2Turns: 0,
     escalations: 0,
     stagnations: 0,
+    compactions: 0,
+    llmCompactions: 0,
+    deterministicCompactions: 0,
     totalDecodeMs: 0,
     totalSystem1Ms: 0,
     totalSystem2Ms: 0,
@@ -181,6 +184,17 @@ export class SkydiveBridgeServer {
     const avgSystem2Ms = this.#stats.system2Turns > 0
       ? Math.round((this.#stats.totalSystem2Ms / this.#stats.system2Turns) * 100) / 100
       : null
+    let compactions = this.#stats.compactions
+    let llmCompactions = this.#stats.llmCompactions
+    let deterministicCompactions = this.#stats.deterministicCompactions
+    for (const s of this.#sessions.values()) {
+      const ds = s.dualBrain?.stats
+      if (ds) {
+        compactions += ds.compactions || 0
+        llmCompactions += ds.llmCompactions || 0
+        deterministicCompactions += ds.deterministicCompactions || 0
+      }
+    }
     return {
       running: this.running,
       url: this.url,
@@ -196,11 +210,17 @@ export class SkydiveBridgeServer {
       system2Turns: this.#stats.system2Turns,
       escalations: this.#stats.escalations,
       stagnations: this.#stats.stagnations,
+      compactions,
+      llmCompactions,
+      deterministicCompactions,
       avgSystem1Ms,
       avgSystem2Ms,
       avgDecodeMs,
       stats: {
         ...this.#stats,
+        compactions,
+        llmCompactions,
+        deterministicCompactions,
         avgDecodeMs,
         avgSystem1Ms,
         avgSystem2Ms,
@@ -336,6 +356,7 @@ export class SkydiveBridgeServer {
       keyframesDecoded: 0,
       lastError: null,
       activeAbort: null,
+      sessionAbort: new AbortController(),
       pendingAcks: new Map(),
       closed: false,
     }
@@ -767,6 +788,9 @@ export class SkydiveBridgeServer {
           acks,
           screenChanged: true,
         })
+        if (session.memory && session.dualBrain?.triggerCompaction) {
+          session.dualBrain.triggerCompaction(session.memory, { signal: session.sessionAbort.signal })
+        }
         this.#emit({ type: 'turn.done', sessionId: session.id, turn, reason: hitTerminal ? 'terminal_command' : 'model_stop' })
         return
       }
@@ -805,6 +829,9 @@ export class SkydiveBridgeServer {
         acks,
         screenChanged: stagnation ? stagnation.screenChanged : true,
       })
+      if (session.memory && session.dualBrain?.triggerCompaction) {
+        session.dualBrain.triggerCompaction(session.memory, { signal: session.sessionAbort.signal })
+      }
       history.push({
         turn,
         thought: plan.thought,
@@ -822,6 +849,13 @@ export class SkydiveBridgeServer {
     session.closed = true
     this.#sessions.delete(session.id)
     session.activeAbort?.abort(new Error(`Session closed: ${reason}`))
+    session.sessionAbort?.abort(new Error(`Session closed: ${reason}`))
+    const ds = session.dualBrain?.stats
+    if (ds) {
+      this.#stats.compactions += ds.compactions || 0
+      this.#stats.llmCompactions += ds.llmCompactions || 0
+      this.#stats.deterministicCompactions += ds.deterministicCompactions || 0
+    }
     try { session.streamDecoder?.close?.() } catch {}
     session.streamDecoder = null
     for (const resolver of session.pendingAcks.values()) {

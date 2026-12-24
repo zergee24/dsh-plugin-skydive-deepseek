@@ -6,7 +6,7 @@ export const FROZEN_SYSTEM_PROMPT = [
   'Coordinates use the normalized norm1000 grid: x and y in 0..1000.',
   'Batch deterministic actions into one macro turn when safe (e.g. click + sleep + text + press, or 2-3 certain steps).',
   'If the current frame requires multi-step planning, tricky calculation (e.g. 2048 move), or resolving a confusing UI, set "need_deep_think":true and "actions":[] and "continue":true.',
-  'Use memory_patch concisely to maintain phase (<=40 chars), plan (<=6 short steps), step_index, and durable facts (add_fact <=80 chars). Set label to a brief HUD status note when helpful.',
+  'Use memory_patch concisely to maintain phase (<=40 chars), plan (<=6 short steps), step_index, and durable facts (add_fact <=80 chars). Earlier evicted observations and milestones are folded into checkpoint_summary when present. Set label to a brief HUD status note when helpful.',
   'Supported action objects:',
   '- {"type":"tap_text","text":"exact visible label"} (prefer when visible text is unique and unambiguous)',
   '- {"type":"launch_app","app":"package or app name"}',
@@ -38,6 +38,21 @@ const MAX_STEER_LEN = 120
 const MAX_FAILURE_LEN = 100
 const MAX_THOUGHT_LEN = 80
 const MAX_UI_HINTS_LEN = 600
+const MAX_CHECKPOINT_LEN = 360
+const MAX_PENDING_EVICTIONS = 16
+const MAX_EVICTION_ITEM_LEN = 120
+
+function isDurableEviction(item) {
+  return item.startsWith('fact:') || item.startsWith('steer:')
+}
+
+function summarizeEvictedAction(rec) {
+  if (!rec || typeof rec !== 'object') return ''
+  const actions = Array.isArray(rec.actions) && rec.actions.length > 0 ? rec.actions.join('+') : 'noop'
+  const flags = `${rec.ok === false ? '[fail]' : ''}${rec.changed === false ? '[same]' : ''}`
+  const thought = rec.thought ? `(${clipText(rec.thought, 36)})` : ''
+  return `t${rec.turn}:${actions}${flags}${thought}`
+}
 
 function clipText(value, maxLen) {
   if (typeof value !== 'string') return ''
@@ -118,6 +133,24 @@ export class WorkingMemory {
     this.failedAttempts = []
     this.stuckCount = 0
     this.turnCount = 0
+    this.checkpointSummary = ''
+    this.compactionCount = 0
+    this.pendingEvictions = []
+  }
+
+  #enqueueEviction(entry) {
+    const clean = clipText(entry, MAX_EVICTION_ITEM_LEN)
+    if (!clean) return
+    if (this.pendingEvictions.includes(clean)) return
+    if (this.pendingEvictions.length >= MAX_PENDING_EVICTIONS) {
+      const nonDurableIdx = this.pendingEvictions.findIndex(item => !isDurableEviction(item))
+      if (nonDurableIdx >= 0) {
+        this.pendingEvictions.splice(nonDurableIdx, 1)
+      } else {
+        this.pendingEvictions.shift()
+      }
+    }
+    this.pendingEvictions.push(clean)
   }
 
   steer(newText) {
@@ -132,6 +165,8 @@ export class WorkingMemory {
         if (prev && this.steers[this.steers.length - 1] !== prev) {
           this.steers.push(prev)
           if (this.steers.length > MAX_STEERS) {
+            const evicted = this.steers.slice(0, this.steers.length - MAX_STEERS)
+            for (const item of evicted) this.#enqueueEviction(`steer:${item}`)
             this.steers = this.steers.slice(-MAX_STEERS)
           }
         }
@@ -170,9 +205,18 @@ export class WorkingMemory {
       if (fact && !this.facts.includes(fact)) {
         this.facts.push(fact)
         if (this.facts.length > MAX_FACTS) {
+          const evicted = this.facts.slice(0, this.facts.length - MAX_FACTS)
+          for (const item of evicted) this.#enqueueEviction(`fact:${item}`)
           this.facts = this.facts.slice(-MAX_FACTS)
         }
       }
+    }
+
+    const checkpointPatch = patch.checkpoint_summary !== undefined
+      ? patch.checkpoint_summary
+      : patch.checkpointSummary
+    if (typeof checkpointPatch === 'string') {
+      this.checkpointSummary = clipText(checkpointPatch, MAX_CHECKPOINT_LEN)
     }
 
     const noteFailure = patch.note_failure !== undefined ? patch.note_failure : patch.noteFailure
@@ -187,6 +231,8 @@ export class WorkingMemory {
     if (!clean) return
     this.failedAttempts.push(clean)
     if (this.failedAttempts.length > MAX_FAILED_ATTEMPTS) {
+      const evicted = this.failedAttempts.slice(0, this.failedAttempts.length - MAX_FAILED_ATTEMPTS)
+      for (const item of evicted) this.#enqueueEviction(`fail:${item}`)
       this.failedAttempts = this.failedAttempts.slice(-MAX_FAILED_ATTEMPTS)
     }
   }
@@ -237,8 +283,77 @@ export class WorkingMemory {
       changed: Boolean(screenChanged),
     })
     if (this.recentActions.length > MAX_RECENT_ACTIONS) {
+      const evicted = this.recentActions.slice(0, this.recentActions.length - MAX_RECENT_ACTIONS)
+      for (const rec of evicted) {
+        const line = summarizeEvictedAction(rec)
+        if (line) this.#enqueueEviction(line)
+      }
       this.recentActions = this.recentActions.slice(-MAX_RECENT_ACTIONS)
     }
+  }
+
+  shouldCompact({ minBatch = 4 } = {}) {
+    return this.pendingEvictions.length >= minBatch
+  }
+
+  snapshotEvictions({ minBatch = 4 } = {}) {
+    if (this.pendingEvictions.length < minBatch) return null
+    return {
+      existingSummary: this.checkpointSummary,
+      evictedItems: this.pendingEvictions.slice(),
+      consumedCount: this.pendingEvictions.length,
+      goal: this.goal,
+      phase: this.phase,
+      currentFacts: this.facts.slice(),
+    }
+  }
+
+  applyCompactedSummary(summaryText, { consumedCount = 0 } = {}) {
+    if (typeof summaryText === 'string' && summaryText.trim()) {
+      this.checkpointSummary = clipText(summaryText, MAX_CHECKPOINT_LEN)
+    }
+    if (Number.isFinite(consumedCount) && consumedCount > 0) {
+      const count = Math.min(this.pendingEvictions.length, Math.trunc(consumedCount))
+      this.pendingEvictions.splice(0, count)
+    }
+    this.compactionCount += 1
+    return this.checkpointSummary
+  }
+
+  compactDeterministic() {
+    const existingParts = this.checkpointSummary
+      ? this.checkpointSummary.split(';').map(s => s.trim()).filter(Boolean)
+      : []
+    const durable = []
+    const other = []
+    const seen = new Set()
+    const pushUnique = (raw) => {
+      const item = clipText(raw, MAX_EVICTION_ITEM_LEN)
+      if (!item || seen.has(item)) return
+      seen.add(item)
+      if (isDurableEviction(item)) durable.push(item)
+      else other.push(item)
+    }
+    for (const part of existingParts) pushUnique(part)
+    for (const item of this.pendingEvictions) pushUnique(item)
+
+    const ordered = [...durable, ...other]
+    const kept = []
+    let used = 0
+    for (const item of ordered) {
+      const sep = kept.length > 0 ? 2 : 0
+      if (used + sep + item.length <= MAX_CHECKPOINT_LEN) {
+        kept.push(item)
+        used += sep + item.length
+      } else if (kept.length === 0) {
+        kept.push(item.slice(0, MAX_CHECKPOINT_LEN))
+        break
+      }
+    }
+    this.checkpointSummary = clipText(kept.join('; '), MAX_CHECKPOINT_LEN)
+    this.pendingEvictions = []
+    this.compactionCount += 1
+    return this.checkpointSummary
   }
 
   toPromptPayload({ turn = 1, coordSpace = 'norm1000', frame = null, mode = 'system1', stagnation = null, uiHints = '' } = {}) {
@@ -255,6 +370,8 @@ export class WorkingMemory {
         step_index: this.stepIndex,
         facts: this.facts.slice(-MAX_FACTS),
         steers: this.steers.slice(-MAX_STEERS),
+        ...(this.checkpointSummary ? { checkpoint_summary: this.checkpointSummary } : {}),
+        ...(this.compactionCount > 0 ? { compactions: this.compactionCount } : {}),
       },
       recent_actions: this.recentActions.slice(-MAX_RECENT_ACTIONS),
       failed_attempts: this.failedAttempts.slice(-MAX_FAILED_ATTEMPTS),

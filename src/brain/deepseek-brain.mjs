@@ -48,6 +48,13 @@ export const PHONE_VLA_SYSTEM_PROMPT = [
   'Never type passwords, OTPs, or payment info. When the goal is complete, emit {"type":"done","summary":"..."} with "continue":false.',
 ].join('\n')
 
+export const COMPACTION_SYSTEM_PROMPT = [
+  'You are a working-memory compressor for an Android UI automation agent.',
+  'Fold existing_summary and evicted_items into one plain-text factual summary (<=320 chars, no markdown, no JSON).',
+  'Preserve prices, names, findings, completed milestones, user steers, and failed dead-ends. Drop routine noise.',
+  'Output ONLY the compacted plain-text summary.',
+].join('\n')
+
 const EMPTY_RESPONSE_HINT = 'Respond immediately with ONLY a compact single-line JSON object; keep reasoning minimal.'
 const VALID_REASONING_EFFORTS = new Set(['low', 'medium', 'high'])
 const DEFAULT_MAX_TOKENS = 8192
@@ -906,6 +913,49 @@ export class DeepSeekBrain {
     return {
       ...result,
       latencyMs: Math.round((performance.now() - startedAt) * 100) / 100,
+    }
+  }
+
+  async compactMemory({
+    goal = '',
+    existingSummary = '',
+    evictedItems = [],
+    phase = '',
+    currentFacts = [],
+    timeoutMs = 3000,
+    signal,
+  } = {}) {
+    if (this.modelFn) return null
+    if (!Array.isArray(evictedItems) || evictedItems.length === 0) return null
+    if (signal?.aborted) return null
+
+    const safeTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.max(50, Math.trunc(timeoutMs)) : 3000
+    const timeoutSignal = AbortSignal.timeout(safeTimeoutMs)
+    const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+
+    try {
+      const selected = this.selectChannel()
+      const userText = JSON.stringify({
+        goal: String(goal || '').slice(0, 200),
+        phase: String(phase || '').slice(0, 40),
+        existing_summary: String(existingSummary || '').slice(0, 360),
+        current_facts: Array.isArray(currentFacts) ? currentFacts.slice(0, 6) : [],
+        evicted_items: evictedItems.slice(0, 16),
+      })
+      const dispatched = await this.#dispatchWithSelected(selected, userText, null, combinedSignal, {
+        systemPrompt: COMPACTION_SYSTEM_PROMPT,
+        maxTokens: 256,
+        thinkingMode: 'disabled',
+        reasoningEffort: 'off',
+      })
+      const cleaned = String(dispatched?.text || '')
+        .replace(/```[\s\S]*?```/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+      if (!cleaned) return null
+      return cleaned.slice(0, 360)
+    } catch {
+      return null
     }
   }
 

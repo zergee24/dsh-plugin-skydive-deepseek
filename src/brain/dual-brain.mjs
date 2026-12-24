@@ -20,6 +20,9 @@ function resolveDeepProfile(reasoningEffort) {
 }
 
 export class DualBrainController {
+  #compacting = false
+  #pendingCompaction = null
+
   constructor({ brain, config = {}, onBrainMode = null } = {}) {
     this.brain = brain
     this.config = config
@@ -27,6 +30,9 @@ export class DualBrainController {
     this.system1Turns = 0
     this.system2Turns = 0
     this.escalations = 0
+    this.compactions = 0
+    this.llmCompactions = 0
+    this.deterministicCompactions = 0
     this._system1TotalMs = 0
     this._system2TotalMs = 0
   }
@@ -213,11 +219,101 @@ export class DualBrainController {
     }
   }
 
+  triggerCompaction(memory, { signal, minBatch = 4, timeoutMs = 3000 } = {}) {
+    if (!memory || typeof memory.shouldCompact !== 'function') return null
+
+    if (this.#compacting) {
+      if (
+        Array.isArray(memory.pendingEvictions)
+        && memory.pendingEvictions.length >= 8
+        && typeof memory.compactDeterministic === 'function'
+      ) {
+        memory.compactDeterministic()
+        this.compactions += 1
+        this.deterministicCompactions += 1
+      }
+      return this.#pendingCompaction
+    }
+
+    if (!memory.shouldCompact({ minBatch })) return null
+    const snapshot = typeof memory.snapshotEvictions === 'function'
+      ? memory.snapshotEvictions({ minBatch })
+      : null
+    if (!snapshot) return null
+
+    if (typeof this.brain?.compactMemory !== 'function') {
+      if (typeof memory.compactDeterministic === 'function') {
+        memory.compactDeterministic()
+        this.compactions += 1
+        this.deterministicCompactions += 1
+      }
+      return null
+    }
+
+    const baseCompactionCount = Number.isFinite(memory.compactionCount) ? memory.compactionCount : 0
+    this.#compacting = true
+    const promise = (async () => {
+      try {
+        const summary = await this.brain.compactMemory({
+          goal: snapshot.goal,
+          existingSummary: snapshot.existingSummary,
+          evictedItems: snapshot.evictedItems,
+          phase: snapshot.phase,
+          currentFacts: snapshot.currentFacts,
+          timeoutMs,
+          signal,
+        })
+        if (typeof summary === 'string' && summary.trim()) {
+          if (memory.compactionCount === baseCompactionCount) {
+            memory.applyCompactedSummary(summary, { consumedCount: snapshot.consumedCount })
+            this.compactions += 1
+            this.llmCompactions += 1
+            return { kind: 'llm', summary: memory.checkpointSummary }
+          }
+          return null
+        }
+        if (Array.isArray(memory.pendingEvictions) && memory.pendingEvictions.length > 0 && typeof memory.compactDeterministic === 'function') {
+          const folded = memory.compactDeterministic()
+          this.compactions += 1
+          this.deterministicCompactions += 1
+          return { kind: 'deterministic', summary: folded }
+        }
+        return null
+      } catch {
+        if (Array.isArray(memory.pendingEvictions) && memory.pendingEvictions.length > 0 && typeof memory.compactDeterministic === 'function') {
+          const folded = memory.compactDeterministic()
+          this.compactions += 1
+          this.deterministicCompactions += 1
+          return { kind: 'deterministic', summary: folded }
+        }
+        return null
+      } finally {
+        this.#compacting = false
+        this.#pendingCompaction = null
+      }
+    })()
+
+    this.#pendingCompaction = promise
+    return promise
+  }
+
+  maybeCompact(memory, opts) {
+    return this.triggerCompaction(memory, opts)
+  }
+
+  async waitForPendingCompaction() {
+    if (!this.#pendingCompaction) return null
+    return this.#pendingCompaction
+  }
+
   get stats() {
     return {
       system1Turns: this.system1Turns,
       system2Turns: this.system2Turns,
       escalations: this.escalations,
+      compactions: this.compactions,
+      llmCompactions: this.llmCompactions,
+      deterministicCompactions: this.deterministicCompactions,
       avgSystem1Ms: this.system1Turns > 0 ? roundMs(this._system1TotalMs / this.system1Turns) : 0,
       avgSystem2Ms: this.system2Turns > 0 ? roundMs(this._system2TotalMs / this.system2Turns) : 0,
     }

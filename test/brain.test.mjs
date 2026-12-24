@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import test from 'node:test'
-import { DeepSeekBrain, SYSTEM_PROMPT, normalizePlan, resolveMessagesEndpoint } from '../src/brain/deepseek-brain.mjs'
+import { COMPACTION_SYSTEM_PROMPT, DeepSeekBrain, SYSTEM_PROMPT, normalizePlan, resolveMessagesEndpoint } from '../src/brain/deepseek-brain.mjs'
 import { validateConfig } from '../src/config.mjs'
 
 const sampleFrame = { seq: 1, width: 360, height: 640, base64: Buffer.from('fake-jpeg').toString('base64') }
@@ -575,4 +575,51 @@ test('DeepSeekBrain maps effort=max natively on Messages API and to high with HT
   assert.equal(chatBodies[0].max_tokens, 65536)
   assert.equal(chatBodies[0].reasoning_effort, 'high')
   assert.equal(chatBodies[chatBodies.length - 1].max_tokens, 8192)
+})
+
+test('DeepSeekBrain.compactMemory sends text-only request with thinking disabled and never throws', async () => {
+  const bodies = []
+  const fetchImpl = async (_url, init) => {
+    bodies.push(JSON.parse(init.body))
+    return {
+      ok: true,
+      async json() {
+        return {
+          choices: [{ message: { content: '  fact:item=499; steer:buy cheapest; fail:coupon expired  ' } }],
+        }
+      },
+    }
+  }
+  const { value } = validateConfig({
+    channel: 'openai-compatible',
+    apiBaseUrl: 'http://127.0.0.1:9/v1',
+    apiKey: 'sk-compact',
+    model: 'deepseek-flash',
+    apiProtocol: 'chat-completions',
+  })
+  const brain = new DeepSeekBrain({ config: value, fetchImpl })
+  const summary = await brain.compactMemory({
+    goal: 'compare headphones',
+    existingSummary: 'opened shop',
+    evictedItems: ['fact:item=499', 'steer:buy cheapest', 'fail:coupon expired'],
+    phase: 'compare',
+    currentFacts: ['color=black'],
+  })
+  assert.equal(summary, 'fact:item=499; steer:buy cheapest; fail:coupon expired')
+  assert.equal(bodies.length, 1)
+  assert.equal(bodies[0].max_tokens, 256)
+  assert.deepEqual(bodies[0].thinking, { type: 'disabled' })
+  assert.equal(bodies[0].messages[0].content, COMPACTION_SYSTEM_PROMPT)
+  assert.equal(typeof bodies[0].messages[1].content, 'string')
+
+  // Returns null on HTTP error instead of throwing
+  const failBrain = new DeepSeekBrain({
+    config: value,
+    fetchImpl: async () => ({ ok: false, status: 500, async text() { return 'boom' } }),
+  })
+  assert.equal(await failBrain.compactMemory({ evictedItems: ['fact:a'] }), null)
+
+  // Returns null when custom modelFn is set
+  const customBrain = new DeepSeekBrain({ config: value, modelFn: async () => ({ actions: [] }) })
+  assert.equal(await customBrain.compactMemory({ evictedItems: ['fact:a'] }), null)
 })

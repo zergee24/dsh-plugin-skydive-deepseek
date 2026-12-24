@@ -479,7 +479,163 @@ test('SkydiveBridgeServer v2 E2E: stream decoder, DualBrain S1->S2 escalation, H
     assert.ok(health.system1Turns >= 1)
     assert.ok(health.system2Turns >= 1)
     assert.ok(health.escalations >= 1)
+    assert.equal(typeof health.stats.compactions, 'number')
     assert.ok(health.avgDecodeMs != null)
+  } finally {
+    if (streamTimer) clearInterval(streamTimer)
+    await clientPc.close().catch(() => {})
+    await bridge.stop()
+  }
+})
+
+test('SkydiveBridgeServer triggers overflow compaction on long session and reports stats.compactions in /health', async () => {
+  let turnCall = 0
+  let compactionCalls = 0
+  const fetchImpl = async (_url, init) => {
+    const body = JSON.parse(init.body)
+    if (body.max_tokens === 256) {
+      compactionCalls += 1
+      return {
+        ok: true,
+        headers: { get: () => 'application/json' },
+        async json() {
+          return {
+            choices: [{
+              finish_reason: 'stop',
+              message: { content: 'Early steps completed; cheapest=1999 noted.' },
+            }],
+          }
+        },
+      }
+    }
+    turnCall += 1
+    const done = turnCall >= 11
+    return {
+      ok: true,
+      headers: { get: () => 'application/json' },
+      async json() {
+        return {
+          choices: [{
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                thought: `step ${turnCall}`,
+                memory_patch: { add_fact: `fact_${turnCall}=${turnCall}` },
+                actions: done ? [] : [{ type: 'click', x: 500, y: 500 }],
+                continue: !done,
+              }),
+            },
+          }],
+        }
+      },
+    }
+  }
+
+  const bridge = new SkydiveBridgeServer({
+    config: {
+      port: 0,
+      maxTurns: 15,
+      decoderMode: 'stream',
+      deepThinkMode: 'off',
+      apiProtocol: 'chat-completions',
+      channel: 'openai-compatible',
+      apiBaseUrl: 'http://127.0.0.1:9/v1',
+      apiKey: 'sk-test-compact',
+      model: 'deepseek-flash',
+      settleMs: 5,
+      frameWaitMs: 4000,
+    },
+    fetchImpl,
+  })
+  await bridge.start()
+
+  const clientPc = new RTCPeerConnection({
+    codecs: { video: [useH264()], audio: [useOPUS()] },
+  })
+  let streamTimer = null
+  try {
+    clientPc.addTransceiver(new MediaStreamTrack({ kind: 'audio' }), { direction: 'sendrecv' })
+    const videoTrack = new MediaStreamTrack({ kind: 'video' })
+    const videoTransceiver = clientPc.addTransceiver(videoTrack, { direction: 'sendonly' })
+    const dc = clientPc.createDataChannel('skydive_v1')
+
+    const offer = await clientPc.createOffer()
+    await clientPc.setLocalDescription(offer)
+    await waitForIceComplete(clientPc)
+
+    const resp = await fetch(bridge.sdUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        session: { type: 'skydive', model: 'sd-fast', computer: { platform: 'android', reasoning_effort: 'low', drawing: { supported: ['label'] } } },
+        transport: { type: 'webrtc', sdp: clientPc.localDescription.sdp },
+      }),
+    })
+    assert.equal(resp.status, 201)
+    const handshake = await resp.json()
+
+    const annexB = generateTestH264AnnexB({ width: 360, height: 640, frames: 1 })
+    const payloadType = videoTransceiver.codecs.find(c => c.mimeType.toLowerCase() === 'video/h264')?.payloadType ?? 96
+    let seq = 1
+    let ts = 9000
+    const sendKeyframe = () => {
+      const chunks = packetizeAnnexBToRtp(annexB, { startSeq: seq, timestamp: ts, mtu: 1100 })
+      for (const ch of chunks) {
+        videoTrack.writeRtp(new RtpPacket(new RtpHeader({
+          payloadType,
+          sequenceNumber: ch.sequenceNumber,
+          timestamp: ch.timestamp,
+          ssrc: 0x44556677,
+          marker: ch.marker,
+        }), ch.payload))
+      }
+      seq = (seq + chunks.length) & 0xffff
+      ts = (ts + 9000) >>> 0
+    }
+
+    const donePromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('compaction E2E timed out')), 15000)
+      dc.stateChanged.subscribe(state => {
+        if (state === 'open') {
+          sendKeyframe()
+          streamTimer = setInterval(sendKeyframe, 80)
+        }
+      })
+      dc.onMessage.subscribe(raw => {
+        const msg = JSON.parse(typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8'))
+        if (msg.type === 'session.created') {
+          dc.send(JSON.stringify({
+            type: 'input.text.append',
+            event_id: 'evt_c1',
+            submission_id: 'sub_c1',
+            text: '执行多步任务触发压缩',
+            source: 'typed',
+          }))
+        } else if (msg.type === 'computer.commands') {
+          dc.send(JSON.stringify({
+            type: 'computer.command.results',
+            event_id: `ack_${msg.batch_seq}`,
+            results: msg.updates.map(u => ({ command_id: u.command_id, status: 'succeeded', timestamp: Date.now() / 1000 })),
+          }))
+          if (msg.updates.some(u => u.command.type === 'computer.task.finish')) {
+            clearTimeout(timer)
+            resolve()
+          }
+        } else if (msg.type === 'error') {
+          clearTimeout(timer)
+          reject(new Error(`Unexpected bridge error: ${msg.code} ${msg.message}`))
+        }
+      })
+    })
+
+    await clientPc.setRemoteDescription({ type: 'answer', sdp: handshake.transport.sdp })
+    await donePromise
+    await new Promise(r => setTimeout(r, 150))
+
+    const health = await fetch(`${bridge.url}/health`).then(r => r.json())
+    assert.ok(compactionCalls >= 1, `expected background LLM compaction call, got ${compactionCalls}`)
+    assert.ok(health.stats.compactions >= 1, `expected stats.compactions >= 1, got ${health.stats.compactions}`)
+    assert.ok(health.compactions >= 1)
   } finally {
     if (streamTimer) clearInterval(streamTimer)
     await clientPc.close().catch(() => {})

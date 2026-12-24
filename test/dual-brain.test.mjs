@@ -212,7 +212,153 @@ test('DualBrainController.planStep escalates same-turn from System 1 to System 2
     system1Turns: 1,
     system2Turns: 1,
     escalations: 1,
+    compactions: 0,
+    llmCompactions: 0,
+    deterministicCompactions: 0,
     avgSystem1Ms: 120,
     avgSystem2Ms: 850,
   })
+})
+
+test('WorkingMemory captures overflows from all buffers, preserves newer evictions during async compaction, and compacts deterministically', () => {
+  const mem = new WorkingMemory({ goal: 'goal-0' })
+
+  // Overflow steers (>3)
+  mem.steer('goal-1')
+  mem.steer('goal-2')
+  mem.steer('goal-3')
+  mem.steer('goal-4')
+  assert.ok(mem.pendingEvictions.includes('steer:goal-0'))
+
+  // Overflow facts (>6)
+  for (let i = 1; i <= 8; i += 1) {
+    mem.applyPatch({ add_fact: `f${i}` })
+  }
+  assert.ok(mem.pendingEvictions.includes('fact:f1'))
+  assert.ok(mem.pendingEvictions.includes('fact:f2'))
+
+  // Overflow failedAttempts (>4)
+  for (let i = 1; i <= 5; i += 1) {
+    mem.applyPatch({ note_failure: `err-${i}` })
+  }
+  assert.ok(mem.pendingEvictions.includes('fail:err-1'))
+
+  // Overflow recentActions (>6)
+  for (let t = 1; t <= 7; t += 1) {
+    mem.recordTurn({
+      turn: t,
+      mode: 'system1',
+      thought: `step ${t}`,
+      commands: [{ command_id: `c${t}`, command: { type: 'computer.click', x: t * 10, y: 100 } }],
+      acks: [{ command_id: `c${t}`, status: 'succeeded' }],
+      screenChanged: true,
+    })
+  }
+  assert.ok(mem.pendingEvictions.some(e => e.startsWith('t1:')))
+
+  assert.equal(mem.shouldCompact({ minBatch: 4 }), true)
+  const snap = mem.snapshotEvictions({ minBatch: 4 })
+  assert.ok(snap && snap.consumedCount >= 4)
+
+  // New eviction arrives while async compaction is in flight
+  mem.applyPatch({ add_fact: 'f9-late' })
+  assert.ok(mem.pendingEvictions.includes('fact:f3'))
+
+  mem.applyCompactedSummary('compacted early milestones', { consumedCount: snap.consumedCount })
+  assert.equal(mem.checkpointSummary, 'compacted early milestones')
+  assert.equal(mem.compactionCount, 1)
+  assert.deepEqual(mem.pendingEvictions, ['fact:f3'])
+
+  // Deterministic fold respects 360-char bound and prefers durable fact:/steer: first
+  for (let i = 10; i <= 18; i += 1) {
+    mem.applyPatch({ add_fact: `durable-${i}-${'x'.repeat(30)}` })
+  }
+  const folded = mem.compactDeterministic()
+  assert.ok(folded.length <= 360)
+  assert.ok(folded.includes('fact:f3'))
+  assert.equal(mem.pendingEvictions.length, 0)
+  assert.equal(mem.compactionCount, 2)
+})
+
+test('DualBrainController.triggerCompaction folds non-blocking via LLM with deterministic fallback and concurrency guard', async () => {
+  let resolveLlm = null
+  const calls = []
+  const fakeBrain = {
+    compactMemory(req) {
+      calls.push(req)
+      return new Promise(resolve => {
+        resolveLlm = resolve
+      })
+    },
+  }
+  const ctrl = new DualBrainController({ brain: fakeBrain, config: {} })
+  const mem = new WorkingMemory({ goal: 'shop' })
+  for (let i = 1; i <= 10; i += 1) mem.applyPatch({ add_fact: `price-${i}` })
+
+  const p = ctrl.triggerCompaction(mem)
+  assert.ok(p && typeof p.then === 'function')
+  assert.equal(calls.length, 1)
+  // Still in flight, not blocked
+  assert.equal(mem.compactionCount, 0)
+
+  // Concurrent trigger while <8 pending does not launch a second LLM call
+  ctrl.triggerCompaction(mem)
+  assert.equal(calls.length, 1)
+
+  resolveLlm('price-1 to price-4 seen')
+  const out = await p
+  assert.deepEqual(out, { kind: 'llm', summary: 'price-1 to price-4 seen' })
+  assert.equal(mem.checkpointSummary, 'price-1 to price-4 seen')
+  assert.equal(ctrl.stats.compactions, 1)
+  assert.equal(ctrl.stats.llmCompactions, 1)
+  assert.equal(ctrl.stats.deterministicCompactions, 0)
+
+  // Fallback to deterministic when compactMemory returns null / throws
+  const fallbackCtrl = new DualBrainController({
+    brain: { async compactMemory() { throw new Error('timeout') } },
+    config: {},
+  })
+  const mem2 = new WorkingMemory({ goal: 'search' })
+  for (let i = 1; i <= 10; i += 1) mem2.applyPatch({ add_fact: `hit-${i}` })
+  const out2 = await fallbackCtrl.triggerCompaction(mem2)
+  assert.equal(out2.kind, 'deterministic')
+  assert.ok(mem2.checkpointSummary.includes('fact:hit-1'))
+  assert.equal(fallbackCtrl.stats.compactions, 1)
+  assert.equal(fallbackCtrl.stats.deterministicCompactions, 1)
+})
+
+test('20-turn WorkingMemory simulation keeps prompt payload O(1) while retaining early facts in checkpoint_summary', async () => {
+  const ctrl = new DualBrainController({
+    brain: { async compactMemory() { return null } },
+    config: {},
+  })
+  const mem = new WorkingMemory({ goal: 'compare 20 phones and pick best value' })
+  const sizes = []
+
+  for (let t = 1; t <= 20; t += 1) {
+    mem.applyPatch({
+      phase: `scan-${t}`,
+      plan: ['open item', 'check price', 'record', 'back'],
+      step_index: t % 4,
+      add_fact: t === 1 ? 'cheapest=1999' : `model-${t}=${2000 + t * 50}`,
+    })
+    mem.recordTurn({
+      turn: t,
+      mode: 'system1',
+      thought: `viewed phone ${t} details page`,
+      commands: [{ command_id: `c${t}`, command: { type: 'computer.click', x: 500, y: 400 } }],
+      acks: [{ command_id: `c${t}`, status: 'succeeded' }],
+      screenChanged: true,
+    })
+    await ctrl.triggerCompaction(mem)
+    sizes.push(JSON.stringify(mem.toPromptPayload({ turn: t, frame: sampleFrame, mode: 'system1' })).length)
+  }
+
+  await ctrl.waitForPendingCompaction()
+  const finalPayload = mem.toPromptPayload({ turn: 20, frame: sampleFrame, mode: 'system1' })
+  assert.ok(finalPayload.memory.compactions >= 1)
+  assert.ok(finalPayload.memory.checkpoint_summary.includes('cheapest=1999'))
+  assert.ok(finalPayload.memory.checkpoint_summary.length <= 360)
+  // After initial fill (turn 10 vs turn 20), payload stays strictly bounded O(1)
+  assert.ok(Math.abs(sizes[19] - sizes[9]) < 260, `expected flat O(1) payload, got turn10=${sizes[9]} turn20=${sizes[19]}`)
 })

@@ -94,6 +94,7 @@ test('Plugin lifecycle registers all 8 tools, starts/stops bridge cleanly, and e
     assert.equal(st0.system2Turns, 0)
     assert.equal(st0.escalations, 0)
     assert.equal(st0.stagnations, 0)
+    assert.equal(st0.compactions, 0)
     assert.equal('apiTransport' in st0, true)
     assert.equal('avgDecodeMs' in st0, true)
 
@@ -106,6 +107,8 @@ test('Plugin lifecycle registers all 8 tools, starts/stops bridge cleanly, and e
     assert.equal(health.decoderMode, 'stream')
     assert.equal(health.system1Turns, 0)
     assert.equal(health.system2Turns, 0)
+    assert.equal(health.compactions, 0)
+    assert.equal(health.stats.compactions, 0)
 
     const view = panelSpec.spec.view()
     assert.equal(view.type, 'stack')
