@@ -188,3 +188,158 @@ test('DeepSeekBrain falls back to host LLM when credentials store resolves empty
   assert.equal(plan.channel, 'host')
   assert.equal(plan.actions[0].type, 'tap_text')
 })
+
+test('DeepSeekBrain retries empty length-truncated reasoning response with max_tokens 8192 and thinking disabled', async () => {
+  const bodies = []
+  const fetchImpl = async (_url, init) => {
+    bodies.push(JSON.parse(init.body))
+    if (bodies.length === 1) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            choices: [{
+              finish_reason: 'length',
+              message: {
+                content: '',
+                reasoning_content: '{"actions":[{"type":"click","x":1,"y":1}]} '.repeat(10),
+              },
+            }],
+            usage: { completion_tokens: 4096 },
+          }
+        },
+      }
+    }
+    return {
+      ok: true,
+      async json() {
+        return {
+          choices: [{
+            finish_reason: 'stop',
+            message: {
+              content: '{"thought":"ok","actions":[{"type":"task_finish","title":"done"}],"continue":false}',
+            },
+          }],
+        }
+      },
+    }
+  }
+  const { value } = validateConfig({
+    channel: 'openai-compatible',
+    apiBaseUrl: 'http://127.0.0.1:9/v1',
+    apiKey: 'sk-test',
+    model: 'deepseek-flash',
+  })
+  const brain = new DeepSeekBrain({ config: value, fetchImpl })
+  const plan = await brain.planTurn({ goal: '玩一把2048', frame: sampleFrame, turn: 1, reasoningEffort: 'low' })
+  assert.equal(bodies.length, 2)
+  assert.equal(bodies[0].max_tokens, 4096)
+  assert.equal(bodies[0].reasoning_effort, 'low')
+  assert.equal(bodies[1].max_tokens, 8192)
+  assert.deepEqual(bodies[1].thinking, { type: 'disabled' })
+  assert.equal(bodies[1].reasoning_effort, undefined)
+  assert.ok(bodies[1].messages[1].content[0].text.includes('compact single-line JSON'))
+  assert.equal(plan.actions[0].type, 'task_finish')
+  assert.ok(plan.warnings.some(w => w.includes('finish_reason=length')))
+})
+
+test('DeepSeekBrain safely falls back when /chat/completions returns HTTP 400 for thinking or reasoning_effort', async () => {
+  const bodies = []
+  const fetchImpl = async (_url, init) => {
+    const body = JSON.parse(init.body)
+    bodies.push(body)
+    if (body.reasoning_effort || body.thinking) {
+      return {
+        ok: false,
+        status: 400,
+        async text() { return '{"error":"unsupported parameter"}' },
+      }
+    }
+    return {
+      ok: true,
+      async json() {
+        return {
+          choices: [{
+            finish_reason: 'stop',
+            message: { content: '{"thought":"fallback ok","actions":[{"type":"click","x":500,"y":500}],"continue":false}' },
+          }],
+        }
+      },
+    }
+  }
+  const { value } = validateConfig({
+    channel: 'openai-compatible',
+    apiBaseUrl: 'http://127.0.0.1:9/v1',
+    apiKey: 'sk-test',
+    model: 'deepseek-flash',
+  })
+  const brain = new DeepSeekBrain({ config: value, fetchImpl })
+  const planLow = await brain.planTurn({ goal: 'tap', frame: sampleFrame, turn: 1, reasoningEffort: 'high' })
+  assert.equal(bodies.length, 2)
+  assert.equal(bodies[0].reasoning_effort, 'high')
+  assert.equal(bodies[1].reasoning_effort, undefined)
+  assert.equal(bodies[1].thinking, undefined)
+  assert.equal(planLow.actions[0].type, 'click')
+
+  bodies.length = 0
+  const planOff = await brain.planTurn({ goal: 'tap', frame: sampleFrame, turn: 1, reasoningEffort: 'off' })
+  assert.equal(bodies.length, 2)
+  assert.deepEqual(bodies[0].thinking, { type: 'disabled' })
+  assert.equal(bodies[1].thinking, undefined)
+  assert.equal(planOff.actions[0].type, 'click')
+})
+
+test('DeepSeekBrain throws enriched EMPTY_MODEL_RESPONSE after all 3 attempts return empty', async () => {
+  const bodies = []
+  const fetchImpl = async (_url, init) => {
+    bodies.push(JSON.parse(init.body))
+    return {
+      ok: true,
+      async json() {
+        return {
+          choices: [{
+            finish_reason: 'length',
+            message: { content: '   ', reasoning_content: 'thinking...'.repeat(20) },
+          }],
+          usage: { completion_tokens: 8192 },
+        }
+      },
+    }
+  }
+  const { value } = validateConfig({
+    channel: 'openai-compatible',
+    apiBaseUrl: 'http://127.0.0.1:9/v1',
+    apiKey: 'sk-test',
+    model: 'deepseek-flash',
+  })
+  const brain = new DeepSeekBrain({ config: value, fetchImpl })
+  await assert.rejects(
+    () => brain.planTurn({ goal: '玩一把2048', frame: sampleFrame, turn: 1 }),
+    err => {
+      assert.equal(err.code, 'EMPTY_MODEL_RESPONSE')
+      assert.equal(err.finishReason, 'length')
+      assert.equal(err.reasoningChars, 220)
+      assert.match(err.message, /finish_reason=length/)
+      assert.match(err.message, /reasoning_chars=220/)
+      assert.match(err.message, /completion_tokens=8192/)
+      return true
+    },
+  )
+  assert.equal(bodies.length, 3)
+  assert.equal(bodies[0].max_tokens, 4096)
+  assert.equal(bodies[1].max_tokens, 8192)
+  assert.deepEqual(bodies[1].thinking, { type: 'disabled' })
+  assert.equal(bodies[2].max_tokens, 8192)
+  assert.equal(bodies[2].thinking, undefined)
+  assert.equal(bodies[2].reasoning_effort, undefined)
+})
+
+test('Config maxTurns defaults to 20 and validates range 1..60', () => {
+  const def = validateConfig({})
+  assert.equal(def.value.maxTurns, 20)
+  const ok60 = validateConfig({ maxTurns: 60 })
+  assert.equal(ok60.value.maxTurns, 60)
+  assert.equal(ok60.issues, undefined)
+  const bad61 = validateConfig({ maxTurns: 61 })
+  assert.ok(bad61.issues?.some(i => i.message.includes('1 and 60')))
+})

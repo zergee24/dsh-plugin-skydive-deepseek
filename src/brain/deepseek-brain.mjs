@@ -48,6 +48,29 @@ export const PHONE_VLA_SYSTEM_PROMPT = [
   'Never type passwords, OTPs, or payment info. When the goal is complete, emit {"type":"done","summary":"..."} with "continue":false.',
 ].join('\n')
 
+const EMPTY_RESPONSE_HINT = 'Respond immediately with ONLY a compact single-line JSON object; keep reasoning minimal.'
+const VALID_REASONING_EFFORTS = new Set(['low', 'medium', 'high'])
+
+function createEmptyModelError({ finishReason = null, reasoningChars = 0, completionTokens = null } = {}) {
+  const parts = []
+  if (finishReason != null && finishReason !== '') parts.push(`finish_reason=${finishReason}`)
+  parts.push(`reasoning_chars=${reasoningChars}`)
+  if (completionTokens != null) parts.push(`completion_tokens=${completionTokens}`)
+  const err = new Error(`Model returned empty response (${parts.join(', ')})`)
+  err.code = 'EMPTY_MODEL_RESPONSE'
+  err.finishReason = finishReason
+  err.reasoningChars = reasoningChars
+  err.completionTokens = completionTokens
+  return err
+}
+
+function isRetryablePlanError(err) {
+  const msg = String(err?.message || '')
+  return err?.code === 'EMPTY_MODEL_RESPONSE'
+    || msg.includes('Model returned empty response')
+    || msg.includes('Model output is not valid JSON')
+}
+
 function extractJsonObject(raw) {
   const text = String(raw || '').trim()
   if (!text) throw new Error('Model returned empty response')
@@ -320,7 +343,7 @@ export class DeepSeekBrain {
     throw new Error('No DeepSeek credentials found: sign in to DeepSeek or set DEEPSEEK_API_KEY')
   }
 
-  async #dispatchWithSelected(selected, userText, frame, signal, { systemPrompt, mimeType }) {
+  async #dispatchWithSelected(selected, userText, frame, signal, opts = {}) {
     if (selected.channel === 'dsh-deepseek-vision') {
       const cred = await resolveDshDeepSeekCredential(this.ctx, selected.baseUrl, signal)
       if (cred) {
@@ -334,12 +357,12 @@ export class DeepSeekBrain {
           userText,
           frame,
           signal,
-          { systemPrompt, mimeType },
+          opts,
         )
         return { text, warnings: [], channel: 'dsh-deepseek-vision', model: selected.model }
       }
       if (selected.fallbackHostRoute) {
-        const out = await this.#callHost(selected.fallbackHostRoute, userText, frame, signal, { systemPrompt, mimeType })
+        const out = await this.#callHost(selected.fallbackHostRoute, userText, frame, signal, opts)
         return {
           text: out.text,
           warnings: out.warnings,
@@ -350,14 +373,51 @@ export class DeepSeekBrain {
       throw new Error('No DeepSeek credentials found: sign in to DeepSeek or set DEEPSEEK_API_KEY')
     }
     if (selected.channel === 'host') {
-      const out = await this.#callHost(selected.route, userText, frame, signal, { systemPrompt, mimeType })
+      const out = await this.#callHost(selected.route, userText, frame, signal, opts)
       return { text: out.text, warnings: out.warnings, channel: 'host', model: selected.model }
     }
-    const text = await this.#callOpenAiCompatible(selected, userText, frame, signal, { systemPrompt, mimeType })
+    const text = await this.#callOpenAiCompatible(selected, userText, frame, signal, opts)
     return { text, warnings: [], channel: selected.channel, model: selected.model }
   }
 
-  async planTurn({ goal, frame, turn = 1, history = [], signal } = {}) {
+  async #runWithRetries(selected, baseUserText, frame, signal, { systemPrompt, mimeType, reasoningEffort, normalize }) {
+    const attempts = [
+      { maxTokens: 4096, reasoningEffort, thinkingMode: undefined, userText: baseUserText },
+      { maxTokens: 8192, reasoningEffort: undefined, thinkingMode: 'disabled', userText: `${baseUserText}\n${EMPTY_RESPONSE_HINT}` },
+      { maxTokens: 8192, reasoningEffort: undefined, thinkingMode: undefined, userText: `${baseUserText}\n${EMPTY_RESPONSE_HINT}` },
+    ]
+    let lastErr = null
+    const allWarnings = []
+    for (let i = 0; i < attempts.length; i++) {
+      signal?.throwIfAborted?.()
+      const attempt = attempts[i]
+      try {
+        const dispatched = await this.#dispatchWithSelected(selected, attempt.userText, frame, signal, {
+          systemPrompt,
+          mimeType,
+          maxTokens: attempt.maxTokens,
+          reasoningEffort: attempt.reasoningEffort,
+          thinkingMode: attempt.thinkingMode,
+        })
+        if (dispatched.warnings?.length) allWarnings.push(...dispatched.warnings)
+        const plan = normalize(dispatched.text)
+        return {
+          ...plan,
+          channel: dispatched.channel,
+          model: dispatched.model,
+          warnings: allWarnings,
+        }
+      } catch (err) {
+        if (signal?.aborted) throw err
+        lastErr = err
+        if (!isRetryablePlanError(err) || i === attempts.length - 1) throw err
+        allWarnings.push(`plan-retry-${i + 1}: ${err.message}`)
+      }
+    }
+    throw lastErr
+  }
+
+  async planTurn({ goal, frame, turn = 1, history = [], reasoningEffort, signal } = {}) {
     const startedAt = performance.now()
     const selected = this.selectChannel()
     const userText = JSON.stringify({
@@ -368,39 +428,31 @@ export class DeepSeekBrain {
       history: history.slice(-6),
     })
 
-    let rawText = ''
-    let warnings = []
-
     if (selected.channel === 'custom') {
-      const res = await this.modelFn({ goal, frame, turn, history, systemPrompt: SYSTEM_PROMPT, userText, signal })
+      const res = await this.modelFn({ goal, frame, turn, history, reasoningEffort, systemPrompt: SYSTEM_PROMPT, userText, signal })
       const plan = normalizePlan(res, this.config.maxActionsPerTurn)
       return {
         ...plan,
         channel: 'custom',
         model: 'custom-model-fn',
         latencyMs: Math.round((performance.now() - startedAt) * 100) / 100,
-        warnings,
+        warnings: [],
       }
     }
 
-    const dispatched = await this.#dispatchWithSelected(selected, userText, frame, signal, {
+    const result = await this.#runWithRetries(selected, userText, frame, signal, {
       systemPrompt: SYSTEM_PROMPT,
       mimeType: 'image/jpeg',
+      reasoningEffort,
+      normalize: text => normalizePlan(text, this.config.maxActionsPerTurn),
     })
-    rawText = dispatched.text
-    warnings = dispatched.warnings
-
-    const plan = normalizePlan(rawText, this.config.maxActionsPerTurn)
     return {
-      ...plan,
-      channel: dispatched.channel,
-      model: dispatched.model,
+      ...result,
       latencyMs: Math.round((performance.now() - startedAt) * 100) / 100,
-      warnings,
     }
   }
 
-  async planPhoneTurn({ goal, observation, turn = 1, history = [], visionAttached = false, signal } = {}) {
+  async planPhoneTurn({ goal, observation, turn = 1, history = [], visionAttached = false, reasoningEffort, signal } = {}) {
     const startedAt = performance.now()
     const selected = this.selectChannel()
     const canAttachImage = Boolean(visionAttached && observation?.image?.base64 && !observation?.hasSecret)
@@ -445,9 +497,6 @@ export class DeepSeekBrain {
       history: history.slice(-6),
     })
 
-    let rawText = ''
-    let warnings = []
-
     if (selected.channel === 'custom') {
       const res = await this.modelFn({
         kind: 'phone',
@@ -457,6 +506,7 @@ export class DeepSeekBrain {
         visionAttached: canAttachImage,
         turn,
         history,
+        reasoningEffort,
         systemPrompt: PHONE_VLA_SYSTEM_PROMPT,
         userText,
         signal,
@@ -467,34 +517,32 @@ export class DeepSeekBrain {
         channel: 'custom',
         model: 'custom-model-fn',
         latencyMs: Math.round((performance.now() - startedAt) * 100) / 100,
-        warnings,
+        warnings: [],
       }
     }
 
-    const dispatched = await this.#dispatchWithSelected(selected, userText, frame, signal, {
+    const result = await this.#runWithRetries(selected, userText, frame, signal, {
       systemPrompt: PHONE_VLA_SYSTEM_PROMPT,
       mimeType,
+      reasoningEffort,
+      normalize: text => normalizePhonePlan(text, this.config.maxActionsPerTurn),
     })
-    rawText = dispatched.text
-    warnings = dispatched.warnings
-
-    const plan = normalizePhonePlan(rawText, this.config.maxActionsPerTurn)
     return {
-      ...plan,
-      channel: dispatched.channel,
-      model: dispatched.model,
+      ...result,
       latencyMs: Math.round((performance.now() - startedAt) * 100) / 100,
-      warnings,
     }
   }
 
-  async #callHost(route, userText, frame, signal, { systemPrompt = SYSTEM_PROMPT, mimeType = 'image/jpeg' } = {}) {
+  async #callHost(route, userText, frame, signal, { systemPrompt = SYSTEM_PROMPT, mimeType = 'image/jpeg', maxTokens = 4096, reasoningEffort, thinkingMode } = {}) {
     const warnings = []
+    const effectiveEffort = thinkingMode === 'disabled'
+      ? 'off'
+      : (reasoningEffort !== undefined ? reasoningEffort : route.reasoningEffort)
     const options = {
       provider: route.provider,
       model: route.model,
-      maxTokens: 1024,
-      ...(route.reasoningEffort !== undefined ? { reasoningEffort: route.reasoningEffort } : {}),
+      maxTokens,
+      ...(effectiveEffort !== undefined ? { reasoningEffort: effectiveEffort } : {}),
     }
     const { config: preparedConfig, stream } = await route.llm.prepareCall(options, signal)
     const runStream = async (content) => {
@@ -534,7 +582,7 @@ export class DeepSeekBrain {
     }
   }
 
-  async #callOpenAiCompatible(selected, userText, frame, signal, { systemPrompt = SYSTEM_PROMPT, mimeType = 'image/jpeg' } = {}) {
+  async #callOpenAiCompatible(selected, userText, frame, signal, { systemPrompt = SYSTEM_PROMPT, mimeType = 'image/jpeg', maxTokens = 4096, reasoningEffort, thinkingMode } = {}) {
     const actualMime = frame?.mimeType || mimeType
     const content = frame?.base64
       ? [
@@ -547,30 +595,64 @@ export class DeepSeekBrain {
     if (!selected.headers && selected.apiKey) headers.authorization = `Bearer ${selected.apiKey}`
     const endpoint = selected.endpoint || `${selected.baseUrl}/chat/completions`
 
-    const res = await this.fetchImpl(endpoint, {
+    const baseBody = {
+      model: selected.model,
+      temperature: 0.1,
+      max_tokens: maxTokens,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content },
+      ],
+    }
+    const extras = {}
+    if (thinkingMode === 'disabled' || reasoningEffort === 'off') {
+      extras.thinking = { type: 'disabled' }
+    } else if (typeof reasoningEffort === 'string' && VALID_REASONING_EFFORTS.has(reasoningEffort)) {
+      extras.reasoning_effort = reasoningEffort
+    }
+    const hasExtras = Object.keys(extras).length > 0
+
+    let res = await this.fetchImpl(endpoint, {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        model: selected.model,
-        temperature: 0.1,
-        max_tokens: 1024,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content },
-        ],
-      }),
+      body: JSON.stringify(hasExtras ? { ...baseBody, ...extras } : baseBody),
       signal,
     })
+    if (!res.ok && res.status === 400 && hasExtras) {
+      res = await this.fetchImpl(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(baseBody),
+        signal,
+      })
+    }
     if (!res.ok) {
       const body = await res.text().catch(() => '')
       throw new Error(`OpenAI-compatible API HTTP ${res.status}: ${body.slice(0, 300)}`)
     }
     const json = await res.json()
-    const contentOut = json?.choices?.[0]?.message?.content
-    if (typeof contentOut === 'string') return contentOut
-    if (Array.isArray(contentOut)) {
-      return contentOut.filter(b => b.type === 'text').map(b => b.text).join('')
+    const choice = json?.choices?.[0]
+    const message = choice?.message
+    const contentOut = message?.content
+    let text = null
+    if (typeof contentOut === 'string') {
+      text = contentOut
+    } else if (Array.isArray(contentOut)) {
+      text = contentOut.filter(b => b?.type === 'text').map(b => b.text).join('')
+    } else if (contentOut == null && choice && message && (typeof message.reasoning_content === 'string' || choice.finish_reason != null)) {
+      text = ''
+    } else {
+      throw new Error('OpenAI-compatible response missing choices[0].message.content')
     }
-    throw new Error('OpenAI-compatible response missing choices[0].message.content')
+    if (!text.trim()) {
+      const reasoningChars = typeof message?.reasoning_content === 'string' ? message.reasoning_content.length : 0
+      const completionTokens = Number.isFinite(json?.usage?.completion_tokens) ? json.usage.completion_tokens : null
+      throw createEmptyModelError({
+        finishReason: choice?.finish_reason ?? null,
+        reasoningChars,
+        completionTokens,
+      })
+    }
+    return text
   }
 }

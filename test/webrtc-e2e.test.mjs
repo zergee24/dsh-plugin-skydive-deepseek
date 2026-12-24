@@ -162,3 +162,131 @@ test('Full WebRTC loopback E2E: HTTP 201 handshake -> H.264 RTP -> JPEG decode -
     await bridge.stop()
   }
 })
+
+async function runSafetyFinishedLoopback({ modelFn, maxTurns = 1, reasoningEffort = 'high' }) {
+  const seenReasoningEfforts = []
+  const bridge = new SkydiveBridgeServer({
+    config: { port: 0, maxTurns, settleMs: 10, frameWaitMs: 4000, safetyMode: 'balanced' },
+    async modelFn(args) {
+      seenReasoningEfforts.push(args.reasoningEffort)
+      return modelFn(args)
+    },
+  })
+  await bridge.start()
+  const clientPc = new RTCPeerConnection({
+    codecs: { video: [useH264()], audio: [useOPUS()] },
+  })
+  const receivedEvents = []
+  let streamTimer = null
+  try {
+    const audioTrack = new MediaStreamTrack({ kind: 'audio' })
+    const videoTrack = new MediaStreamTrack({ kind: 'video' })
+    clientPc.addTransceiver(audioTrack, { direction: 'sendrecv' })
+    const videoTransceiver = clientPc.addTransceiver(videoTrack, { direction: 'sendonly' })
+    const dc = clientPc.createDataChannel('skydive_v1')
+
+    const offer = await clientPc.createOffer()
+    await clientPc.setLocalDescription(offer)
+    await waitForIceComplete(clientPc)
+
+    const resp = await fetch(bridge.sdUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        session: {
+          type: 'skydive',
+          model: 'deepseek-flash',
+          computer: { platform: 'android', reasoning_effort: reasoningEffort },
+        },
+        transport: { type: 'webrtc', sdp: clientPc.localDescription.sdp },
+      }),
+    })
+    assert.equal(resp.status, 201)
+    const handshake = await resp.json()
+    const annexB = generateTestH264AnnexB({ width: 360, height: 640, frames: 1 })
+    const payloadType = videoTransceiver.codecs.find(c => c.mimeType.toLowerCase() === 'video/h264')?.payloadType ?? 96
+    let seq = 1
+    let ts = 9000
+    const sendKeyframe = () => {
+      const chunks = packetizeAnnexBToRtp(annexB, { startSeq: seq, timestamp: ts, mtu: 1100 })
+      for (const ch of chunks) {
+        const header = new RtpHeader({
+          payloadType,
+          sequenceNumber: ch.sequenceNumber,
+          timestamp: ch.timestamp,
+          ssrc: 0x22334455,
+          marker: ch.marker,
+        })
+        videoTrack.writeRtp(new RtpPacket(header, ch.payload))
+      }
+      seq = (seq + chunks.length) & 0xffff
+      ts = (ts + 9000) >>> 0
+    }
+
+    const finishedPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('safety.finished test timed out')), 12000)
+      dc.stateChanged.subscribe(state => {
+        if (state === 'open') {
+          sendKeyframe()
+          streamTimer = setInterval(sendKeyframe, 200)
+        }
+      })
+      dc.onMessage.subscribe(raw => {
+        const msg = JSON.parse(typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8'))
+        receivedEvents.push(msg)
+        if (msg.type === 'session.created') {
+          dc.send(JSON.stringify({
+            type: 'input.text.append',
+            event_id: 'evt_sf',
+            submission_id: 'sub_sf',
+            text: '玩一把2048',
+            source: 'typed',
+          }))
+        } else if (msg.type === 'computer.commands') {
+          dc.send(JSON.stringify({
+            type: 'computer.command.results',
+            event_id: `ack_${msg.batch_seq}`,
+            results: msg.updates.map(u => ({ command_id: u.command_id, status: 'succeeded', timestamp: Date.now() / 1000 })),
+          }))
+        } else if (msg.type === 'computer.safety.finished') {
+          clearTimeout(timer)
+          resolve(msg)
+        } else if (msg.type === 'error') {
+          clearTimeout(timer)
+          reject(new Error(`Unexpected bridge error: ${msg.code} ${msg.message}`))
+        }
+      })
+    })
+
+    await clientPc.setRemoteDescription({ type: 'answer', sdp: handshake.transport.sdp })
+    const safetyFinished = await finishedPromise
+    return { safetyFinished, seenReasoningEfforts, receivedEvents }
+  } finally {
+    if (streamTimer) clearInterval(streamTimer)
+    await clientPc.close().catch(() => {})
+    await bridge.stop()
+  }
+}
+
+test('SkydiveBridgeServer emits computer.safety.finished on maxTurns and forwards reasoning_effort', async () => {
+  const { safetyFinished, seenReasoningEfforts } = await runSafetyFinishedLoopback({
+    maxTurns: 1,
+    reasoningEffort: 'high',
+    modelFn: () => ({ thought: 'keep playing', actions: [{ type: 'click', x: 500, y: 500 }], continue: true }),
+  })
+  assert.equal(safetyFinished.type, 'computer.safety.finished')
+  assert.equal(safetyFinished.outcome, 'max_turns')
+  assert.deepEqual(seenReasoningEfforts, ['high'])
+})
+
+test('SkydiveBridgeServer emits computer.safety.finished on zero-action turn', async () => {
+  const { safetyFinished, seenReasoningEfforts } = await runSafetyFinishedLoopback({
+    maxTurns: 3,
+    reasoningEffort: 'off',
+    modelFn: () => ({ thought: 'nothing to do', actions: [], continue: false }),
+  })
+  assert.equal(safetyFinished.type, 'computer.safety.finished')
+  assert.equal(safetyFinished.outcome, 'completed')
+  assert.equal(safetyFinished.explanation, 'nothing to do')
+  assert.deepEqual(seenReasoningEfforts, ['off'])
+})

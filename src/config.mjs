@@ -16,7 +16,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   apiKey: '',
   model: 'deepseek-flash',
   coordSpace: 'norm1000',
-  maxTurns: 6,
+  maxTurns: 20,
   maxActionsPerTurn: 6,
   settleMs: 400,
   frameWaitMs: 4000,
@@ -87,8 +87,8 @@ export function validateConfig(input = {}) {
   if (!COORD_SPACE_VALUES.has(value.coordSpace)) {
     issues.push({ message: 'coordSpace must be norm1000, norm1, or pixels' })
   }
-  if (!isIntInRange(value.maxTurns, 1, 20)) {
-    issues.push({ message: 'maxTurns must be an integer between 1 and 20' })
+  if (!isIntInRange(value.maxTurns, 1, 60)) {
+    issues.push({ message: 'maxTurns must be an integer between 1 and 60' })
   }
   if (!isIntInRange(value.maxActionsPerTurn, 1, 12)) {
     issues.push({ message: 'maxActionsPerTurn must be an integer between 1 and 12' })

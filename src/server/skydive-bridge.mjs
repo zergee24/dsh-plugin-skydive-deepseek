@@ -11,6 +11,7 @@ import {
   buildError,
   buildHandshakeResponse,
   buildInputAccepted,
+  buildSafetyFinished,
   buildSessionClosed,
   buildSessionCreated,
   compileActionToSkydiveCommand,
@@ -504,7 +505,10 @@ export class SkydiveBridgeServer {
       signal.throwIfAborted()
       lastFrameSeq = frame.seq
 
-      const plan = await this.brain.planTurn({ goal, frame, turn, history, signal })
+      const reasoningEffort = typeof session.computer?.reasoning_effort === 'string'
+        ? session.computer.reasoning_effort
+        : undefined
+      const plan = await this.brain.planTurn({ goal, frame, turn, history, reasoningEffort, signal })
       signal.throwIfAborted()
       session.turns += 1
       this.#stats.turnsExecuted += 1
