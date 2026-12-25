@@ -15,6 +15,7 @@
     "dsh": ">=0.3.0-rc.2 <0.4.0-0"
   },
   "dependencies": {
+    "opusscript": "^0.1.1",
     "werift": "^0.29.4"
   },
   "scripts": {

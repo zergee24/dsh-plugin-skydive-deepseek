@@ -104,6 +104,7 @@ export function buildPanelView(bridgeStatus, phoneStatus = null) {
       ['端点 / sdUrl', bridgeStatus.sdUrl || '—'],
       ['ffmpeg', bridgeStatus.ffmpegPath ? '已就绪 / Ready' : '缺失 / Missing'],
       ['解码 / Decoder', `${bridgeStatus.decoderMode || 'stream'} · ${bridgeStatus.apiTransport || 'auto'} (丢${bridgeStatus.framesDropped ?? 0}/合${bridgeStatus.framesCoalesced ?? 0})`],
+      ['语音 / Voice', `${bridgeStatus.voiceEnabled === false ? '关闭' : '已就绪'} (听${bridgeStatus.voiceUtterances ?? 0}/打断${bridgeStatus.voiceBargeIns ?? 0}/播${bridgeStatus.voiceTtsCount ?? 0})`],
       ['快慢脑 / S1/S2', `${s1} / ${s2}`],
       ['升级 / Escalations', `${esc} (停滞 ${bridgeStatus.stagnations ?? 0} · 压缩 ${bridgeStatus.compactions ?? 0})`],
       ['平均耗时 / Avg', `S1 ${avgS1} · S2 ${avgS2} · 解码 ${avgDec}`],

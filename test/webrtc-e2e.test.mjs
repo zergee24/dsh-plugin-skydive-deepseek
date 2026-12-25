@@ -642,3 +642,125 @@ test('SkydiveBridgeServer triggers overflow compaction on long session and repor
     await bridge.stop()
   }
 })
+
+test('SkydiveBridgeServer voice SDP keeps sendrecv audio before video, handles audio_clear, and blocks forbidden Reset click', async () => {
+  const events = []
+  const bridge = new SkydiveBridgeServer({
+    config: {
+      port: 0,
+      voiceEnabled: true,
+      voiceAutoSpeak: false,
+      decoderMode: 'stream',
+      settleMs: 10,
+      frameWaitMs: 4000,
+    },
+    async modelFn() {
+      return {
+        thought: 'click Reset button',
+        actions: [{ type: 'click', x: 900, y: 120 }],
+        continue: false,
+      }
+    },
+    onEvent: e => events.push(e),
+  })
+  await bridge.start()
+
+  const clientPc = new RTCPeerConnection({
+    codecs: { video: [useH264()], audio: [useOPUS()] },
+  })
+  let streamTimer = null
+  try {
+    clientPc.addTransceiver(new MediaStreamTrack({ kind: 'audio' }), { direction: 'sendrecv' })
+    const videoTrack = new MediaStreamTrack({ kind: 'video' })
+    const videoTransceiver = clientPc.addTransceiver(videoTrack, { direction: 'sendonly' })
+    const dc = clientPc.createDataChannel('skydive_v1')
+
+    const offer = await clientPc.createOffer()
+    await clientPc.setLocalDescription(offer)
+    await waitForIceComplete(clientPc)
+
+    const resp = await fetch(bridge.sdUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        session: { type: 'skydive', model: 'sd-fast', computer: { platform: 'android', drawing: { supported: ['label'] } } },
+        transport: { type: 'webrtc', sdp: clientPc.localDescription.sdp },
+      }),
+    })
+    assert.equal(resp.status, 201)
+    const handshake = await resp.json()
+    const sdp = handshake.transport.sdp
+    const audioIdx = sdp.indexOf('m=audio ')
+    const videoIdx = sdp.indexOf('m=video ')
+    const appIdx = sdp.indexOf('m=application ')
+    assert.ok(audioIdx >= 0 && videoIdx > audioIdx && appIdx > videoIdx, 'SDP m-line order must stay audio -> video -> application')
+    const audioSection = sdp.slice(audioIdx, videoIdx)
+    assert.ok(audioSection.includes('a=sendrecv'), `expected a=sendrecv in audio section, got:\n${audioSection}`)
+
+    const annexB = generateTestH264AnnexB({ width: 360, height: 640, frames: 1 })
+    const payloadType = videoTransceiver.codecs.find(c => c.mimeType.toLowerCase() === 'video/h264')?.payloadType ?? 96
+    let seq = 1
+    let ts = 9000
+    const sendKeyframe = () => {
+      const chunks = packetizeAnnexBToRtp(annexB, { startSeq: seq, timestamp: ts, mtu: 1100 })
+      for (const ch of chunks) {
+        videoTrack.writeRtp(new RtpPacket(new RtpHeader({
+          payloadType,
+          sequenceNumber: ch.sequenceNumber,
+          timestamp: ch.timestamp,
+          ssrc: 0x55667788,
+          marker: ch.marker,
+        }), ch.payload))
+      }
+      seq = (seq + chunks.length) & 0xffff
+      ts = (ts + 9000) >>> 0
+    }
+
+    const donePromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('voice+reset guard E2E timed out')), 12000)
+      dc.stateChanged.subscribe(state => {
+        if (state === 'open') {
+          sendKeyframe()
+          streamTimer = setInterval(sendKeyframe, 150)
+        }
+      })
+      dc.onMessage.subscribe(raw => {
+        const msg = JSON.parse(typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8'))
+        if (msg.type === 'session.created') {
+          dc.send(JSON.stringify({ type: 'audio_clear' }))
+          dc.send(JSON.stringify({
+            type: 'input.text.append',
+            event_id: 'evt_v1',
+            submission_id: 'sub_v1',
+            text: 'play 2048. never tap Reset',
+            source: 'typed',
+          }))
+        } else if (msg.type === 'computer.safety.finished') {
+          clearTimeout(timer)
+          resolve(msg)
+        } else if (msg.type === 'error') {
+          clearTimeout(timer)
+          reject(new Error(`Unexpected bridge error: ${msg.code} ${msg.message}`))
+        }
+      })
+    })
+
+    await clientPc.setRemoteDescription({ type: 'answer', sdp })
+    await donePromise
+    await new Promise(r => setTimeout(r, 50))
+
+    assert.ok(events.some(e => e.type === 'voice.audio_clear'), 'audio_clear event must be handled')
+    assert.ok(events.some(e => e.type === 'safety.blocked'), 'forbidden Reset click must be blocked')
+    assert.equal(events.filter(e => e.type === 'commands.sent').length, 0, 'blocked Reset click must not be dispatched')
+
+    const health = await fetch(`${bridge.url}/health`).then(r => r.json())
+    assert.equal(health.voiceEnabled, true)
+    assert.equal(typeof health.voiceUtterances, 'number')
+    assert.equal(typeof health.voiceBargeIns, 'number')
+    assert.equal(typeof health.voiceTtsCount, 'number')
+  } finally {
+    if (streamTimer) clearInterval(streamTimer)
+    await clientPc.close().catch(() => {})
+    await bridge.stop()
+  }
+})

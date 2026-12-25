@@ -4,6 +4,7 @@ const SAFETY_VALUES = new Set(['balanced', 'strict', 'off'])
 const DECODER_MODE_VALUES = new Set(['stream', 'oneshot'])
 const DEEP_THINK_MODE_VALUES = new Set(['auto', 'always', 'off'])
 const API_PROTOCOL_VALUES = new Set(['auto', 'messages', 'chat-completions'])
+const TTS_VOICE_VALUES = new Set(['stella', 'tide'])
 const MODE_VALUES = new Set(['drive', 'dry-run', 'guide', 'stealth'])
 const VISION_MODE_VALUES = new Set(['adaptive', 'always', 'tree-only'])
 const PHONE_SAFETY_VALUES = new Set(['balanced', 'strict', 'host-only'])
@@ -27,6 +28,10 @@ export const DEFAULT_CONFIG = Object.freeze({
   decoderMode: 'stream',
   deepThinkMode: 'auto',
   apiProtocol: 'auto',
+  voiceEnabled: true,
+  ttsVoice: 'stella',
+  bargeInEnabled: true,
+  voiceAutoSpeak: true,
   ffmpegPath: '',
   autoStart: false,
   // Option 1: pure dsh-Go 2.3.2 phone VLA plugin settings
@@ -116,6 +121,18 @@ export function validateConfig(input = {}) {
   }
   if (!API_PROTOCOL_VALUES.has(value.apiProtocol)) {
     issues.push({ message: 'apiProtocol must be auto, messages, or chat-completions' })
+  }
+  if (typeof value.voiceEnabled !== 'boolean') {
+    issues.push({ message: 'voiceEnabled must be a boolean' })
+  }
+  if (!TTS_VOICE_VALUES.has(value.ttsVoice)) {
+    issues.push({ message: 'ttsVoice must be stella or tide' })
+  }
+  if (typeof value.bargeInEnabled !== 'boolean') {
+    issues.push({ message: 'bargeInEnabled must be a boolean' })
+  }
+  if (typeof value.voiceAutoSpeak !== 'boolean') {
+    issues.push({ message: 'voiceAutoSpeak must be a boolean' })
   }
   if (typeof value.ffmpegPath !== 'string') {
     issues.push({ message: 'ffmpegPath must be a string' })

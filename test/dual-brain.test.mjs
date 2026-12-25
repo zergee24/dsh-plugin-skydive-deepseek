@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { FROZEN_SYSTEM_PROMPT, WorkingMemory, extractUiHints } from '../src/brain/context-manager.mjs'
+import { FROZEN_SYSTEM_PROMPT, WorkingMemory, extractForbiddenTargets, extractUiHints } from '../src/brain/context-manager.mjs'
 import { DualBrainController } from '../src/brain/dual-brain.mjs'
 
 const sampleFrame = { seq: 1, width: 360, height: 640, base64: Buffer.from('fake-jpeg').toString('base64') }
@@ -12,7 +12,35 @@ test('FROZEN_SYSTEM_PROMPT is immutable and byte-identical across turns', () => 
   assert.ok(FROZEN_SYSTEM_PROMPT.includes('memory_patch'))
   assert.ok(FROZEN_SYSTEM_PROMPT.includes('norm1000'))
   assert.ok(FROZEN_SYSTEM_PROMPT.includes('task_finish'))
+  assert.ok(FROZEN_SYSTEM_PROMPT.includes('Reset'))
+  assert.ok(FROZEN_SYSTEM_PROMPT.includes('"say"'))
   assert.deepEqual(Buffer.from(FROZEN_SYSTEM_PROMPT, 'utf8'), baseline)
+})
+
+test('extractForbiddenTargets parses English and Chinese negative constraints', () => {
+  assert.deepEqual(
+    extractForbiddenTargets('Play 2048, never tap Reset or New Game!'),
+    ['reset', 'new game'],
+  )
+  assert.deepEqual(
+    extractForbiddenTargets('玩 2048，不要点击重置或新游戏，禁止按地址栏'),
+    ['重置', '新游戏', '地址栏'],
+  )
+  assert.deepEqual(
+    extractForbiddenTargets("Do not click the Reset button; don't press \"Reset\" or Clear"),
+    ['reset', 'clear'],
+  )
+  assert.deepEqual(extractForbiddenTargets('Play 2048 and reach 2048'), [])
+})
+
+test('WorkingMemory.recordCancellation clears plan, resets stepIndex, sets phase, and logs failure', () => {
+  const mem = new WorkingMemory({ goal: 'open settings' })
+  mem.applyPatch({ phase: 'navigating', plan: ['tap settings', 'tap wifi'], step_index: 1 })
+  mem.recordCancellation('voice_stop')
+  assert.deepEqual(mem.plan, [])
+  assert.equal(mem.stepIndex, 0)
+  assert.equal(mem.phase, 'cancelled')
+  assert.ok(mem.failedAttempts.some(e => e.includes('cancelled:voice_stop')))
 })
 
 test('extractUiHints splits SkydiveUiAssist visible controls block from goal', () => {

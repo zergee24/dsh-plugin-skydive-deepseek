@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import http from 'node:http'
-import { RTCPeerConnection, useH264, useOPUS } from 'werift'
-import { extractUiHints, WorkingMemory } from '../brain/context-manager.mjs'
+import { MediaStreamTrack, RTCPeerConnection, RtpHeader, RtpPacket, useH264, useOPUS } from 'werift'
+import { extractForbiddenTargets, extractUiHints, WorkingMemory } from '../brain/context-manager.mjs'
 import { DeepSeekBrain } from '../brain/deepseek-brain.mjs'
+import { DeepSeekSpeechClient, isVoiceStopCommand } from '../brain/deepseek-speech.mjs'
 import { DualBrainController } from '../brain/dual-brain.mjs'
 import { validateConfig } from '../config.mjs'
 import {
@@ -13,8 +14,10 @@ import {
 } from '../media/frame-decoder.mjs'
 import { StagnationTracker } from '../media/frame-diff.mjs'
 import { H264Depacketizer } from '../media/h264-depacketizer.mjs'
+import { OpusVoicePipeline } from '../media/opus-voice.mjs'
 import {
-  applySafetyPolicy,
+  applySafetyPolicyWithReport,
+  buildAudioClear,
   buildClearAnnotations,
   buildComputerCommands,
   buildError,
@@ -131,6 +134,9 @@ export class SkydiveBridgeServer {
     compactions: 0,
     llmCompactions: 0,
     deterministicCompactions: 0,
+    voiceUtterances: 0,
+    voiceBargeIns: 0,
+    voiceTtsCount: 0,
     totalDecodeMs: 0,
     totalSystem1Ms: 0,
     totalSystem2Ms: 0,
@@ -139,7 +145,7 @@ export class SkydiveBridgeServer {
     lastFrameDims: null,
   }
 
-  constructor({ ctx = null, config = {}, modelFn = null, fetchImpl = globalThis.fetch, onEvent = null } = {}) {
+  constructor({ ctx = null, config = {}, modelFn = null, fetchImpl = globalThis.fetch, speechClient = null, onEvent = null } = {}) {
     const validated = validateConfig(config)
     if (validated.issues) {
       throw new Error(`Invalid SkydiveBridgeServer config: ${validated.issues.map(i => i.message).join('; ')}`)
@@ -148,6 +154,7 @@ export class SkydiveBridgeServer {
     this.config = validated.value
     this.ffmpegPath = resolveFfmpegPath(this.config.ffmpegPath)
     this.brain = new DeepSeekBrain({ ctx, config: this.config, modelFn, fetchImpl })
+    this.speechClient = speechClient || new DeepSeekSpeechClient({ ctx, config: this.config, fetchImpl })
     this.onEvent = typeof onEvent === 'function' ? onEvent : null
   }
 
@@ -191,6 +198,9 @@ export class SkydiveBridgeServer {
     let deterministicCompactions = this.#stats.deterministicCompactions
     let framesDropped = this.#stats.framesDropped
     let framesCoalesced = this.#stats.framesCoalesced
+    let voiceUtterances = this.#stats.voiceUtterances
+    let voiceBargeIns = this.#stats.voiceBargeIns
+    let voiceTtsCount = this.#stats.voiceTtsCount
     for (const s of this.#sessions.values()) {
       const ds = s.dualBrain?.stats
       if (ds) {
@@ -202,6 +212,12 @@ export class SkydiveBridgeServer {
       if (dec) {
         framesDropped += dec.framesDropped || 0
         framesCoalesced += dec.framesCoalesced || 0
+      }
+      const vs = s.voice?.stats
+      if (vs) {
+        voiceUtterances += vs.utterances || 0
+        voiceBargeIns += vs.bargeIns || 0
+        voiceTtsCount += vs.ttsUtterances || 0
       }
     }
     return {
@@ -217,6 +233,10 @@ export class SkydiveBridgeServer {
       apiTransport: this.brain.lastTransport || 'unknown',
       framesDropped,
       framesCoalesced,
+      voiceEnabled: this.config.voiceEnabled,
+      voiceUtterances,
+      voiceBargeIns,
+      voiceTtsCount,
       system1Turns: this.#stats.system1Turns,
       system2Turns: this.#stats.system2Turns,
       escalations: this.#stats.escalations,
@@ -231,6 +251,9 @@ export class SkydiveBridgeServer {
         ...this.#stats,
         framesDropped,
         framesCoalesced,
+        voiceUtterances,
+        voiceBargeIns,
+        voiceTtsCount,
         compactions,
         llmCompactions,
         deterministicCompactions,
@@ -356,6 +379,13 @@ export class SkydiveBridgeServer {
       stagnation: new StagnationTracker({ stuckThreshold: 2 }),
       dualBrain: null,
       streamDecoder: null,
+      voice: null,
+      outboundAudioTrack: null,
+      audioPayloadType: 111,
+      audioSeq: 1,
+      audioTimestamp: 960,
+      audioSsrc: (Math.floor(Math.random() * 0x7fffffff) >>> 0) || 0x10203040,
+      ttsAbort: null,
       videoReceiver: null,
       videoSsrc: null,
       depacketizer: null,
@@ -484,7 +514,54 @@ export class SkydiveBridgeServer {
       }
     })
 
+    if (this.config.voiceEnabled) {
+      session.voice = new OpusVoicePipeline({
+        bargeInEnabled: this.config.bargeInEnabled,
+        onSpeechStart: info => {
+          this.#emit({ type: 'voice.speech_start', sessionId: session.id, ...info })
+        },
+        onBargeIn: () => {
+          session.ttsAbort?.abort(new Error('barge_in'))
+          this.#sendDc(session, buildAudioClear())
+          this.#emit({ type: 'voice.barge_in', sessionId: session.id })
+        },
+        onUtterance: ({ wav, durationMs }) => {
+          this.#handleVoiceUtterance(session, wav, durationMs).catch(err => {
+            if (session.closed || session.sessionAbort?.signal?.aborted) return
+            this.#emit({ type: 'voice.error', sessionId: session.id, error: err?.message || String(err) })
+          })
+        },
+        onOutboundRtp: (opusBuffer, { timestampIncrement = 960 } = {}) => {
+          if (session.closed || !session.outboundAudioTrack) return
+          try {
+            const header = new RtpHeader({
+              payloadType: session.audioPayloadType,
+              sequenceNumber: session.audioSeq,
+              timestamp: session.audioTimestamp,
+              ssrc: session.audioSsrc,
+              marker: false,
+            })
+            session.outboundAudioTrack.writeRtp(new RtpPacket(header, opusBuffer))
+            session.audioSeq = (session.audioSeq + 1) & 0xffff
+            session.audioTimestamp = (session.audioTimestamp + timestampIncrement) >>> 0
+          } catch {}
+        },
+        onError: err => {
+          this.#emit({ type: 'voice.error', sessionId: session.id, error: err?.message || String(err) })
+        },
+      })
+    }
+
     pc.onTrack.subscribe(track => {
+      if (track.kind === 'audio') {
+        if (session.voice) {
+          track.onReceiveRtp.subscribe(rtpPacket => {
+            if (session.closed) return
+            session.voice.pushRtpPayload(rtpPacket.payload)
+          })
+        }
+        return
+      }
       if (track.kind !== 'video') return
       const transceiver = pc.getTransceivers().find(t => t.receiver?.track === track)
       session.videoReceiver = transceiver?.receiver || null
@@ -538,6 +615,23 @@ export class SkydiveBridgeServer {
     })
 
     await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp })
+    // CRITICAL SDP ORDER: reuse offer's audio transceiver in place BEFORE createAnswer()
+    // so m=audio sendrecv -> m=video recvonly -> m=application stays exact.
+    const audioTransceiver = pc.getTransceivers().find(t => t.receiver?.track?.kind === 'audio' || t.kind === 'audio')
+    if (this.config.voiceEnabled && audioTransceiver) {
+      const outboundAudioTrack = new MediaStreamTrack({ kind: 'audio' })
+      if (typeof audioTransceiver.sender?.replaceTrack === 'function') {
+        await audioTransceiver.sender.replaceTrack(outboundAudioTrack).catch(() => {})
+      }
+      try {
+        audioTransceiver.direction = 'sendrecv'
+      } catch {}
+      session.outboundAudioTrack = outboundAudioTrack
+      const opusCodec = audioTransceiver.codecs?.find?.(c => String(c.mimeType || '').toLowerCase() === 'audio/opus')
+      if (opusCodec?.payloadType != null) {
+        session.audioPayloadType = opusCodec.payloadType
+      }
+    }
     const answer = await pc.createAnswer()
     await pc.setLocalDescription(answer)
     await waitForIceGathering(pc, 2500)
@@ -620,29 +714,74 @@ export class SkydiveBridgeServer {
       return
     }
 
-    if (event.type === 'input.text.append') {
-      const rawGoal = event.text.trim()
-      if (!rawGoal) return
-      const { cleanGoal, uiHints } = extractUiHints(rawGoal)
-      if (!session.memory) {
-        session.memory = new WorkingMemory({ goal: cleanGoal || rawGoal, uiHints })
-      } else {
-        session.memory.steer(rawGoal)
-      }
-      session.stagnation?.reset?.()
-      // Cancel any running turn loop before starting the new user goal.
-      session.activeAbort?.abort(new Error('Superseded by new user instruction'))
-      const abort = new AbortController()
-      session.activeAbort = abort
-      this.#sendDc(session, buildInputAccepted())
-      this.#runGoalLoop(session, cleanGoal || rawGoal, uiHints, abort.signal).catch(err => {
-        if (abort.signal.aborted || session.closed) return
-        session.lastError = err.message
-        this.#stats.errors += 1
-        this.#sendDc(session, buildError('turn_error', err.message))
-        this.#emit({ type: 'turn.error', sessionId: session.id, error: err.message })
-      })
+    if (event.type === 'audio_clear') {
+      session.voice?.interrupt?.()
+      session.ttsAbort?.abort(new Error('client_audio_clear'))
+      this.#emit({ type: 'voice.audio_clear', sessionId: session.id })
+      return
     }
+
+    if (event.type === 'input.text.append') {
+      this.#dispatchGoal(session, event.text, event.source || 'typed')
+    }
+  }
+
+  #dispatchGoal(session, rawText, source = 'typed') {
+    const rawGoal = String(rawText || '').trim()
+    if (!rawGoal) return
+    const { cleanGoal, uiHints } = extractUiHints(rawGoal)
+    if (!session.memory) {
+      session.memory = new WorkingMemory({ goal: cleanGoal || rawGoal, uiHints })
+    } else {
+      session.memory.steer(rawGoal)
+    }
+    session.stagnation?.reset?.()
+    // Cancel any running turn loop before starting the new user goal.
+    session.activeAbort?.abort(new Error('Superseded by new user instruction'))
+    const abort = new AbortController()
+    session.activeAbort = abort
+    this.#sendDc(session, buildInputAccepted())
+    this.#emit({ type: 'goal.started', sessionId: session.id, source })
+    this.#runGoalLoop(session, cleanGoal || rawGoal, uiHints, abort.signal).catch(err => {
+      if (abort.signal.aborted || session.closed) return
+      session.lastError = err.message
+      this.#stats.errors += 1
+      this.#sendDc(session, buildError('turn_error', err.message))
+      this.#emit({ type: 'turn.error', sessionId: session.id, error: err.message })
+    })
+  }
+
+  async #handleVoiceUtterance(session, wav, durationMs) {
+    if (session.closed || !this.config.voiceEnabled) return
+    const text = (await this.speechClient.transcribe(wav, { signal: session.sessionAbort.signal })).trim()
+    if (!text || session.closed) return
+    this.#emit({ type: 'voice.transcript', sessionId: session.id, text, durationMs })
+    if (isVoiceStopCommand(text)) {
+      session.activeAbort?.abort(new Error('voice_stop'))
+      session.memory?.recordCancellation?.('voice_stop')
+      session.stagnation?.reset?.()
+      this.#emit({ type: 'voice.stop', sessionId: session.id, text })
+      this.#speak(session, '好的，已停止')
+      return
+    }
+    this.#dispatchGoal(session, text, 'voice')
+  }
+
+  #speak(session, text) {
+    const clean = String(text || '').trim().slice(0, 160)
+    if (!clean || !this.config.voiceEnabled || !this.config.voiceAutoSpeak) return
+    if (!session.voice || !session.outboundAudioTrack || session.closed) return
+    session.ttsAbort?.abort(new Error('superseded_tts'))
+    const ttsAbort = new AbortController()
+    session.ttsAbort = ttsAbort
+    const pcmStream = this.speechClient.synthesizeStream(clean, {
+      voice: this.config.ttsVoice,
+      signal: ttsAbort.signal,
+    })
+    session.voice.speakPcm24k(pcmStream, { signal: ttsAbort.signal }).catch(err => {
+      if (ttsAbort.signal.aborted || session.closed) return
+      this.#emit({ type: 'voice.tts_error', sessionId: session.id, error: err?.message || String(err) })
+    })
   }
 
   async #waitForAcks(session, commandIds, signal, timeoutMs = 15000) {
@@ -744,15 +883,46 @@ export class SkydiveBridgeServer {
       this.#stats.turnsExecuted += 1
       this.#stats.lastModelMs = plan.latencyMs
 
-      const safeActions = applySafetyPolicy(plan.actions, this.config.safetyMode)
+      const forbiddenTargets = extractForbiddenTargets(session.memory?.goal || goal)
+      const { actions: safeActions, blocked: blockedActions } = applySafetyPolicyWithReport(
+        plan.actions,
+        this.config.safetyMode,
+        { thought: plan.thought, label: plan.label, forbiddenTargets },
+      )
+      if (blockedActions.length > 0) {
+        for (const b of blockedActions) {
+          session.memory?.applyPatch?.({ note_failure: `blocked:${b.reason}` })
+        }
+        this.#emit({ type: 'safety.blocked', sessionId: session.id, turn, blocked: blockedActions })
+      }
       const frameDims = { width: frame.width, height: frame.height }
       const compiled = safeActions.map(a => compileActionToSkydiveCommand(a, frameDims, this.config.coordSpace))
+
+      let spokenThisTurn = false
+      if (plan.say) {
+        this.#speak(session, plan.say)
+        spokenThisTurn = true
+      }
 
       if (compiled.length === 0) {
         const explanation = plan.thought || 'no actions'
         this.#sendTaskFinish(session, taskId, explanation)
         this.#sendDc(session, buildSafetyFinished('completed', explanation))
+        if (!spokenThisTurn && blockedActions.length === 0 && explanation) {
+          this.#speak(session, explanation.slice(0, 60))
+        }
         return
+      }
+
+      const confirmCmd = compiled.find(c => c.type === 'computer.confirm')
+      if (!spokenThisTurn && confirmCmd?.text) {
+        this.#speak(session, confirmCmd.text)
+        spokenThisTurn = true
+      }
+      const finishCmd = compiled.find(c => c.type === 'computer.task.finish')
+      if (!spokenThisTurn && finishCmd?.title) {
+        this.#speak(session, finishCmd.title)
+        spokenThisTurn = true
       }
 
       session.batchSeq += 1
@@ -863,7 +1033,17 @@ export class SkydiveBridgeServer {
     session.closed = true
     this.#sessions.delete(session.id)
     session.activeAbort?.abort(new Error(`Session closed: ${reason}`))
+    session.ttsAbort?.abort(new Error(`Session closed: ${reason}`))
     session.sessionAbort?.abort(new Error(`Session closed: ${reason}`))
+    const vs = session.voice?.stats
+    if (vs) {
+      this.#stats.voiceUtterances += vs.utterances || 0
+      this.#stats.voiceBargeIns += vs.bargeIns || 0
+      this.#stats.voiceTtsCount += vs.ttsUtterances || 0
+    }
+    try { session.voice?.close?.() } catch {}
+    session.voice = null
+    session.outboundAudioTrack = null
     const ds = session.dualBrain?.stats
     if (ds) {
       this.#stats.compactions += ds.compactions || 0

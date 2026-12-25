@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   applySafetyPolicy,
+  applySafetyPolicyWithReport,
+  buildAudioClear,
   buildComputerCommands,
   buildHandshakeResponse,
   compileActionToSkydiveCommand,
@@ -103,4 +105,43 @@ test('applySafetyPolicy gates risky actions in balanced and all mutating actions
   const parsed = parseClientEvent(JSON.stringify({ type: 'computer.command.results', results: [{ command_id: 'c1', status: 'succeeded' }] }))
   assert.equal(parsed.type, 'computer.command.results')
   assert.equal(parsed.results[0].command_id, 'c1')
+})
+
+test('applySafetyPolicyWithReport enforces forbiddenTargets, catches Reset in thought, and ignores negated reminders', () => {
+  assert.deepEqual(JSON.parse(buildAudioClear()), { type: 'audio_clear' })
+
+  const blockedCoord = applySafetyPolicyWithReport(
+    [{ type: 'click', x: 900, y: 120 }],
+    'balanced',
+    { thought: 'I will click Reset button now', forbiddenTargets: ['reset'] },
+  )
+  assert.equal(blockedCoord.actions.length, 0)
+  assert.equal(blockedCoord.blocked.length, 1)
+  assert.equal(blockedCoord.blocked[0].reason, 'forbidden_target:reset')
+
+  const blockedDirect = applySafetyPolicyWithReport(
+    [{ type: 'tap_text', text: 'New Game' }],
+    'balanced',
+    { forbiddenTargets: ['new game'] },
+  )
+  assert.equal(blockedDirect.actions.length, 0)
+  assert.equal(blockedDirect.blocked.length, 1)
+
+  const confirmReset = applySafetyPolicyWithReport(
+    [{ type: 'click', x: 900, y: 120 }],
+    'balanced',
+    { thought: 'click Reset to start over' },
+  )
+  assert.equal(confirmReset.actions.length, 1)
+  assert.equal(confirmReset.actions[0].type, 'confirm')
+
+  const negatedReminder = applySafetyPolicyWithReport(
+    [{ type: 'fling', x: 500, y: 500, dx: -300, dy: 0 }, { type: 'click', x: 500, y: 500 }],
+    'balanced',
+    { thought: 'avoid reset and never tap reset, do not click new game; tap board tile instead', forbiddenTargets: ['reset', 'new game'] },
+  )
+  assert.equal(negatedReminder.blocked.length, 0)
+  assert.equal(negatedReminder.actions.length, 2)
+  assert.equal(negatedReminder.actions[0].type, 'fling')
+  assert.equal(negatedReminder.actions[1].type, 'click')
 })

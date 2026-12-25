@@ -249,6 +249,10 @@ export function buildClearAnnotations() {
   return { type: 'annotations.clear' }
 }
 
+export function buildAudioClear() {
+  return JSON.stringify({ type: 'audio_clear' })
+}
+
 export function buildSafetyFinished(outcome = 'completed', explanation = '') {
   return JSON.stringify({
     type: 'computer.safety.finished',
@@ -321,15 +325,109 @@ function isRiskyAction(action) {
   return texts.some(t => RISKY_TEXT_RE.test(t))
 }
 
-export function applySafetyPolicy(actions, safetyMode = 'balanced') {
-  if (!Array.isArray(actions) || safetyMode === 'off') {
-    return Array.isArray(actions) ? actions.slice() : []
+const RESET_RISK_RE = /\b(reset|restart|new\s+game|clear\s+data)\b|重置|重新开始|清空记录/i
+const NEGATION_PREFIX_RE = /(?:never|avoid|do\s+not|don't|dont|not|no|without|skip|不要|别|禁止|切勿|避免|不点|勿点)(?:\s+(?:tap|click|press|hit|touch|trigger|use|select|open|the|a|on|button|btn)){0,3}\s*$/i
+const ZH_NEGATION_PREFIX_RE = /(?:不要|别|禁止|切勿|避免|勿)(?:去|再|误)?(?:点击|点按|点|按|触发|打开)?\s*$/
+const CLICK_LIKE_TYPES = new Set(['click', 'long_press', 'tap_text'])
+
+function escapeRegex(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function findAffirmativeMatch(text, regex) {
+  if (typeof text !== 'string' || !text.trim()) return null
+  const flags = regex.flags.includes('g') ? regex.flags : `${regex.flags}g`
+  const re = new RegExp(regex.source, flags)
+  let match
+  while ((match = re.exec(text)) !== null) {
+    const before = text.slice(Math.max(0, match.index - 40), match.index)
+    if (NEGATION_PREFIX_RE.test(before) || ZH_NEGATION_PREFIX_RE.test(before)) {
+      continue
+    }
+    return match[0]
   }
+  return null
+}
+
+function matchForbiddenTarget(action, context, type) {
+  const rawTargets = Array.isArray(context?.forbiddenTargets) ? context.forbiddenTargets : []
+  const targets = rawTargets
+    .map(t => String(t || '').trim().toLowerCase())
+    .filter(Boolean)
+  if (targets.length === 0) return null
+
+  const directFields = [action.text, action.label, action.app, action.reason, action.description]
+    .filter(v => typeof v === 'string' && v.trim())
+  const contextFields = CLICK_LIKE_TYPES.has(type)
+    ? [context?.thought, context?.label].filter(v => typeof v === 'string' && v.trim())
+    : []
+
+  for (const target of targets) {
+    const isAsciiWord = /^[a-z0-9_ ]+$/i.test(target)
+    const pattern = isAsciiWord
+      ? new RegExp(`\\b${escapeRegex(target)}\\b`, 'i')
+      : new RegExp(escapeRegex(target), 'i')
+    for (const field of directFields) {
+      if (pattern.test(field)) return { target, source: 'action', matched: field.slice(0, 60) }
+    }
+    for (const field of contextFields) {
+      const hit = findAffirmativeMatch(field, pattern)
+      if (hit) return { target, source: 'context', matched: field.slice(0, 60) }
+    }
+  }
+  return null
+}
+
+function findRiskyActionMatch(action, context, type) {
+  if (!MUTATING_TYPES.has(type)) return null
+  const directTexts = [
+    action.text,
+    action.app,
+    action.reason,
+    action.label,
+    action.key,
+    action.description,
+  ].filter(v => typeof v === 'string' && v.trim())
+  for (const t of directTexts) {
+    if (RISKY_TEXT_RE.test(t) || RESET_RISK_RE.test(t)) return t
+  }
+  if (CLICK_LIKE_TYPES.has(type)) {
+    const ctxTexts = [context?.thought, context?.label].filter(v => typeof v === 'string' && v.trim())
+    for (const t of ctxTexts) {
+      const hit = findAffirmativeMatch(t, RISKY_TEXT_RE) || findAffirmativeMatch(t, RESET_RISK_RE)
+      if (hit) return hit
+    }
+  }
+  return null
+}
+
+export function applySafetyPolicyWithReport(actions, safetyMode = 'balanced', context = {}) {
+  const blocked = []
+  if (!Array.isArray(actions)) return { actions: [], blocked }
   const out = []
+
   for (const action of actions) {
     if (!action || typeof action !== 'object') continue
     const type = String(action.type || '').replace(/^computer\./, '').toLowerCase()
     if (type === 'confirm' || NON_MUTATING_PASSTHROUGH.has(type)) {
+      out.push(action)
+      continue
+    }
+
+    if (MUTATING_TYPES.has(type)) {
+      const forbidden = matchForbiddenTarget(action, context, type)
+      if (forbidden) {
+        blocked.push({
+          type,
+          reason: `forbidden_target:${forbidden.target}`,
+          source: forbidden.source,
+          detail: forbidden.matched,
+        })
+        continue
+      }
+    }
+
+    if (safetyMode === 'off') {
       out.push(action)
       continue
     }
@@ -340,16 +438,23 @@ export function applySafetyPolicy(actions, safetyMode = 'balanced') {
       })
       break
     }
-    if (safetyMode === 'balanced' && isRiskyAction(action)) {
-      out.push({
-        type: 'confirm',
-        text: `检测到敏感操作（${type}）：${String(action.text || action.app || action.reason || '').slice(0, 80)}，是否允许执行？`,
-      })
-      break
+    if (safetyMode === 'balanced') {
+      const risky = findRiskyActionMatch(action, context, type)
+      if (risky) {
+        out.push({
+          type: 'confirm',
+          text: `检测到敏感操作（${type}）：${String(action.text || action.app || action.reason || risky).slice(0, 80)}，是否允许执行？`,
+        })
+        break
+      }
     }
     out.push(action)
   }
-  return out
+  return { actions: out, blocked }
+}
+
+export function applySafetyPolicy(actions, safetyMode = 'balanced', context = {}) {
+  return applySafetyPolicyWithReport(actions, safetyMode, context).actions
 }
 
 function resolveStyle(action) {

@@ -2,11 +2,13 @@ export const FROZEN_SYSTEM_PROMPT = [
   'You are an Android phone visual controller bridging DeepSeek V4.1 Flash to the Skydive real-time protocol.',
   'Each turn you receive one current phone screenshot plus a compact JSON state payload (goal, bounded working memory, recent actions, failures, and optional UI hints).',
   'Respond with ONLY a single-line strict JSON object (no prose, no markdown fences):',
-  '{"thought":"brief","actions":[...],"memory_patch":{"phase":"...","plan":["..."],"step_index":0,"add_fact":"..."},"label":"short HUD text","need_deep_think":false,"continue":true|false}',
+  '{"thought":"brief","actions":[...],"memory_patch":{"phase":"...","plan":["..."],"step_index":0,"add_fact":"..."},"label":"short HUD text","say":"","need_deep_think":false,"continue":true|false}',
   'Coordinates use the normalized norm1000 grid: x and y in 0..1000.',
   'Batch deterministic actions into one macro turn when safe (e.g. click + sleep + text + press, or 2-3 certain steps).',
   'If the current frame requires multi-step planning, tricky calculation (e.g. 2048 move), or resolving a confusing UI, set "need_deep_think":true and "actions":[] and "continue":true.',
   'Use memory_patch concisely to maintain phase (<=40 chars), plan (<=6 short steps), step_index, and durable facts (add_fact <=80 chars). Earlier evicted observations and milestones are folded into checkpoint_summary when present. Set label to a brief HUD status note when helpful.',
+  'Optional "say" (<=60 chars): spoken aloud ONLY on task finish, confirmation, or important status change — omit or leave empty on routine steps.',
+  'During an active in-page game or task, NEVER tap Reset, New Game, the browser tab bar, or the address bar unless explicitly asked by the user.',
   'Supported action objects:',
   '- {"type":"tap_text","text":"exact visible label"} (prefer when visible text is unique and unambiguous)',
   '- {"type":"launch_app","app":"package or app name"}',
@@ -97,6 +99,47 @@ export function extractUiHints(rawText) {
   const after = text.slice(end).trim()
   const cleanGoal = [before, after].filter(Boolean).join('\n').trim()
   return { cleanGoal, uiHints }
+}
+
+/**
+ * Extract explicit negative UI action targets from a user goal
+ * (e.g. "never tap Reset or New Game", "不要点击重置或地址栏").
+ */
+export function extractForbiddenTargets(goal) {
+  const text = String(goal ?? '')
+  if (!text.trim()) return []
+  const patterns = [
+    /(?:\b(?:never|do\s+not|don['’]?t)\s+(?:tap|click|press|hit|touch|open)\s+)(?:the\s+|a\s+)?([^,;.\n!?。；，！？]+)/gi,
+    /(?:不要|禁止|别|切勿|不能)(?:去)?(?:点(?:击)?|按|触碰|打开)\s*([^,;.\n!?。；，！？]+)/g,
+  ]
+  const found = []
+  const seen = new Set()
+  const addToken = (raw) => {
+    const cleaned = String(raw ?? '')
+      .trim()
+      .replace(/^["'“”‘’`]+|["'“”‘’`]+$/g, '')
+      .replace(/^(?:the|a|an)\s+/i, '')
+      .replace(/\s+(?:button|btn|tab|bar|icon|link)$/i, '')
+      .replace(/(?:按钮|标签页?)$/, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase()
+    if (!cleaned || cleaned.length > 40) return
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned)
+      found.push(cleaned)
+    }
+  }
+  for (const re of patterns) {
+    re.lastIndex = 0
+    let match
+    while ((match = re.exec(text)) !== null) {
+      const clause = match[1] || ''
+      const parts = clause.split(/\s*(?:\band\b|\bor\b|以及|或者|或|和|\/|\||、)\s*/i)
+      for (const part of parts) addToken(part)
+    }
+  }
+  return found
 }
 
 function summarizeCommand(cmd) {
@@ -235,6 +278,14 @@ export class WorkingMemory {
       for (const item of evicted) this.#enqueueEviction(`fail:${item}`)
       this.failedAttempts = this.failedAttempts.slice(-MAX_FAILED_ATTEMPTS)
     }
+  }
+
+  recordCancellation(reason = 'user_cancelled') {
+    const note = clipText(String(reason || 'user_cancelled'), 60) || 'user_cancelled'
+    this.plan = []
+    this.stepIndex = 0
+    this.phase = 'cancelled'
+    this.#pushFailure(`cancelled:${note}`)
   }
 
   recordTurn({ turn, mode = 'system1', thought = '', commands = [], acks = [], screenChanged = true } = {}) {

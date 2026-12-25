@@ -352,17 +352,19 @@ test('resolveMessagesEndpoint normalizes DeepSeek and explicit endpoints', () =>
   assert.equal(resolveMessagesEndpoint('https://api.deepseek.com/v1', 'https://proxy.example/custom/messages'), 'https://proxy.example/custom/messages')
 })
 
-test('normalizePlan extracts memoryPatch, needDeepThink, and bounded label', () => {
+test('normalizePlan extracts memoryPatch, needDeepThink, bounded label, and bounded say', () => {
   const plan = normalizePlan(JSON.stringify({
     thought: 'inspect board',
     actions: [],
     memory_patch: { phase: 'planning', plan: ['merge left'], step_index: 0, add_fact: 'top-left is 128' },
     need_deep_think: true,
     label: 'x'.repeat(120),
+    say: 's'.repeat(150),
   }))
   assert.deepEqual(plan.memoryPatch, { phase: 'planning', plan: ['merge left'], step_index: 0, add_fact: 'top-left is 128' })
   assert.equal(plan.needDeepThink, true)
   assert.equal(plan.label.length, 80)
+  assert.equal(plan.say.length, 120)
   assert.equal(plan.continue, true)
 
   const camel = normalizePlan({
@@ -371,10 +373,12 @@ test('normalizePlan extracts memoryPatch, needDeepThink, and bounded label', () 
     memoryPatch: { phase: 'done' },
     needDeepThink: false,
     label: 'Clicking',
+    say: '已完成',
   })
   assert.deepEqual(camel.memoryPatch, { phase: 'done' })
   assert.equal(camel.needDeepThink, false)
   assert.equal(camel.label, 'Clicking')
+  assert.equal(camel.say, '已完成')
 })
 
 test('DeepSeekBrain parses Native Messages API SSE thinking_delta and text_delta', async () => {

@@ -127,6 +127,7 @@ export function normalizePlan(rawPlan, maxActions = 6) {
     memoryPatch,
     needDeepThink: Boolean(obj.need_deep_think || obj.needDeepThink),
     label: typeof obj.label === 'string' ? obj.label.slice(0, 80) : '',
+    say: typeof obj.say === 'string' ? obj.say.slice(0, 120) : '',
   }
 }
 
