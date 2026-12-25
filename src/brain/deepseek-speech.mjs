@@ -17,6 +17,60 @@ const STOP_COMMANDS = new Set([
   'pause',
 ])
 
+const NON_SPEECH_TAG_RE = /\[[^\]]*\]|\([^)]*\)|【[^】]*】|（[^）]*）|<[^>]*>|♪[^♪]*♪|♪+/g
+const EDGE_PUNCT_RE = /^[\s。！!？?.,，、;；:：~～…·\-—_'"“”‘’`]+|[\s。！!？?.,，、;；:：~～…·\-—_'"“”‘’`]+$/g
+
+const HALLUCINATION_TRANSCRIPTS = new Set([
+  // Chinese
+  '字幕',
+  '字幕组',
+  '谢谢',
+  '谢谢观看',
+  '感谢观看',
+  '谢谢大家',
+  '请不吝点赞',
+  '订阅',
+  '关注',
+  '拜拜',
+  '再见',
+  '嗯',
+  '嗯嗯',
+  '啊',
+  '啊啊',
+  '哦',
+  '呃',
+  '唉',
+  '哈',
+  '哈哈',
+  '哈哈哈',
+  '嘿',
+  '喂',
+  '嘶',
+  '咳',
+  // English (lowercased)
+  'uh',
+  'um',
+  'ah',
+  'oh',
+  'hm',
+  'hmm',
+  'mm',
+  'mhm',
+  'eh',
+  'er',
+  'you',
+  'thank you',
+  'thanks',
+  'thank you for watching',
+  'thanks for watching',
+  'subtitles',
+  'subtitles by',
+  'bye',
+  'music',
+  'applause',
+  'laughter',
+])
+
 function normalizeCredentialValue(value) {
   return typeof value === 'string' && value.trim() && !/[\x00-\x20\x7f-\uffff]/.test(value)
     ? value
@@ -46,6 +100,39 @@ export function isVoiceStopCommand(text) {
     .replace(/\s+/g, ' ')
     .toLowerCase()
   return STOP_COMMANDS.has(normalized)
+}
+
+export function classifyVoiceTranscript(text) {
+  const cleanText = String(text ?? '')
+    .replace(NON_SPEECH_TAG_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(EDGE_PUNCT_RE, '')
+    .trim()
+
+  if (!cleanText) {
+    return { kind: 'ignore', reason: 'empty', cleanText: '' }
+  }
+
+  if (isVoiceStopCommand(cleanText)) {
+    return { kind: 'stop', reason: 'stop_command', cleanText }
+  }
+
+  const normalized = cleanText.replace(/\s+/g, ' ').toLowerCase()
+  if (HALLUCINATION_TRANSCRIPTS.has(normalized)) {
+    return { kind: 'ignore', reason: 'hallucination', cleanText }
+  }
+
+  const cjkCount = (cleanText.match(/[\u4e00-\u9fff]/g) || []).length
+  const alnumCount = (cleanText.match(/[a-zA-Z0-9]/g) || []).length
+  if (!(cjkCount >= 2 || (cjkCount === 1 && alnumCount >= 1) || alnumCount >= 3)) {
+    return { kind: 'ignore', reason: 'too_short', cleanText }
+  }
+
+  return { kind: 'command', reason: 'actionable', cleanText }
+}
+
+export function isActionableVoiceTranscript(text) {
+  return classifyVoiceTranscript(text).kind !== 'ignore'
 }
 
 export class DeepSeekSpeechClient {

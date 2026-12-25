@@ -32,6 +32,9 @@ export const DEFAULT_CONFIG = Object.freeze({
   ttsVoice: 'stella',
   bargeInEnabled: true,
   voiceAutoSpeak: true,
+  vadRmsThreshold: 1800,
+  vadNoiseMultiplier: 2.6,
+  vadMinSpeechFrames: 6,
   ffmpegPath: '',
   autoStart: false,
   // Option 1: pure dsh-Go 2.3.2 phone VLA plugin settings
@@ -133,6 +136,15 @@ export function validateConfig(input = {}) {
   }
   if (typeof value.voiceAutoSpeak !== 'boolean') {
     issues.push({ message: 'voiceAutoSpeak must be a boolean' })
+  }
+  if (!isIntInRange(value.vadRmsThreshold, 200, 15000)) {
+    issues.push({ message: 'vadRmsThreshold must be an integer between 200 and 15000' })
+  }
+  if (typeof value.vadNoiseMultiplier !== 'number' || !Number.isFinite(value.vadNoiseMultiplier) || value.vadNoiseMultiplier < 1.0 || value.vadNoiseMultiplier > 10.0) {
+    issues.push({ message: 'vadNoiseMultiplier must be a finite number between 1.0 and 10.0' })
+  }
+  if (!isIntInRange(value.vadMinSpeechFrames, 1, 50)) {
+    issues.push({ message: 'vadMinSpeechFrames must be an integer between 1 and 50' })
   }
   if (typeof value.ffmpegPath !== 'string') {
     issues.push({ message: 'ffmpegPath must be a string' })

@@ -3,7 +3,7 @@ import http from 'node:http'
 import { MediaStreamTrack, RTCPeerConnection, RtpHeader, RtpPacket, useH264, useOPUS } from 'werift'
 import { extractForbiddenTargets, extractUiHints, WorkingMemory } from '../brain/context-manager.mjs'
 import { DeepSeekBrain } from '../brain/deepseek-brain.mjs'
-import { DeepSeekSpeechClient, isVoiceStopCommand } from '../brain/deepseek-speech.mjs'
+import { classifyVoiceTranscript, DeepSeekSpeechClient } from '../brain/deepseek-speech.mjs'
 import { DualBrainController } from '../brain/dual-brain.mjs'
 import { validateConfig } from '../config.mjs'
 import {
@@ -135,6 +135,7 @@ export class SkydiveBridgeServer {
     llmCompactions: 0,
     deterministicCompactions: 0,
     voiceUtterances: 0,
+    voiceIgnored: 0,
     voiceBargeIns: 0,
     voiceTtsCount: 0,
     totalDecodeMs: 0,
@@ -199,8 +200,11 @@ export class SkydiveBridgeServer {
     let framesDropped = this.#stats.framesDropped
     let framesCoalesced = this.#stats.framesCoalesced
     let voiceUtterances = this.#stats.voiceUtterances
+    const voiceIgnored = this.#stats.voiceIgnored
     let voiceBargeIns = this.#stats.voiceBargeIns
     let voiceTtsCount = this.#stats.voiceTtsCount
+    let voiceNoiseFloorRms = null
+    let voiceEffectiveThreshold = null
     for (const s of this.#sessions.values()) {
       const ds = s.dualBrain?.stats
       if (ds) {
@@ -218,6 +222,12 @@ export class SkydiveBridgeServer {
         voiceUtterances += vs.utterances || 0
         voiceBargeIns += vs.bargeIns || 0
         voiceTtsCount += vs.ttsUtterances || 0
+        if (voiceNoiseFloorRms === null && vs.noiseFloorRms != null) {
+          voiceNoiseFloorRms = vs.noiseFloorRms
+        }
+        if (voiceEffectiveThreshold === null && vs.effectiveVadThreshold != null) {
+          voiceEffectiveThreshold = vs.effectiveVadThreshold
+        }
       }
     }
     return {
@@ -235,8 +245,11 @@ export class SkydiveBridgeServer {
       framesCoalesced,
       voiceEnabled: this.config.voiceEnabled,
       voiceUtterances,
+      voiceIgnored,
       voiceBargeIns,
       voiceTtsCount,
+      voiceNoiseFloorRms,
+      voiceEffectiveThreshold,
       system1Turns: this.#stats.system1Turns,
       system2Turns: this.#stats.system2Turns,
       escalations: this.#stats.escalations,
@@ -252,8 +265,11 @@ export class SkydiveBridgeServer {
         framesDropped,
         framesCoalesced,
         voiceUtterances,
+        voiceIgnored,
         voiceBargeIns,
         voiceTtsCount,
+        voiceNoiseFloorRms,
+        voiceEffectiveThreshold,
         compactions,
         llmCompactions,
         deterministicCompactions,
@@ -516,6 +532,9 @@ export class SkydiveBridgeServer {
 
     if (this.config.voiceEnabled) {
       session.voice = new OpusVoicePipeline({
+        vadRmsThreshold: this.config.vadRmsThreshold,
+        vadNoiseMultiplier: this.config.vadNoiseMultiplier,
+        minSpeechFrames: this.config.vadMinSpeechFrames,
         bargeInEnabled: this.config.bargeInEnabled,
         onSpeechStart: info => {
           this.#emit({ type: 'voice.speech_start', sessionId: session.id, ...info })
@@ -752,19 +771,31 @@ export class SkydiveBridgeServer {
   }
 
   async #handleVoiceUtterance(session, wav, durationMs) {
-    if (session.closed || !this.config.voiceEnabled) return
-    const text = (await this.speechClient.transcribe(wav, { signal: session.sessionAbort.signal })).trim()
-    if (!text || session.closed) return
-    this.#emit({ type: 'voice.transcript', sessionId: session.id, text, durationMs })
-    if (isVoiceStopCommand(text)) {
+    if (session.closed || session.sessionAbort?.signal?.aborted || !this.config.voiceEnabled) return
+    const rawText = await this.speechClient.transcribe(wav, { signal: session.sessionAbort.signal })
+    if (session.closed || session.sessionAbort?.signal?.aborted || !this.config.voiceEnabled) return
+    const verdict = classifyVoiceTranscript(rawText)
+    if (verdict.kind === 'ignore') {
+      this.#stats.voiceIgnored += 1
+      this.#emit({
+        type: 'voice.ignored',
+        sessionId: session.id,
+        text: rawText,
+        reason: verdict.reason,
+        durationMs,
+      })
+      return
+    }
+    if (verdict.kind === 'stop') {
       session.activeAbort?.abort(new Error('voice_stop'))
       session.memory?.recordCancellation?.('voice_stop')
       session.stagnation?.reset?.()
-      this.#emit({ type: 'voice.stop', sessionId: session.id, text })
+      this.#emit({ type: 'voice.stop', sessionId: session.id, text: verdict.cleanText })
       this.#speak(session, '好的，已停止')
       return
     }
-    this.#dispatchGoal(session, text, 'voice')
+    this.#emit({ type: 'voice.transcript', sessionId: session.id, text: verdict.cleanText, durationMs })
+    this.#dispatchGoal(session, verdict.cleanText, 'voice')
   }
 
   #speak(session, text) {

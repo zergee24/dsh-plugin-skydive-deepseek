@@ -195,3 +195,110 @@ test('OpusVoicePipeline speakPcm24k streams AsyncIterable chunks with odd-byte s
     decoder.delete()
   }
 })
+
+test('OpusVoicePipeline adaptive noise floor ignores ~1200 and ~2000 RMS room noise while detecting loud speech', () => {
+  const encoder = new OpusScript(48000, 1, OpusScript.Application.VOIP)
+  const utterances = []
+  const pipeline = new OpusVoicePipeline({
+    bargeInFrames: 3,
+    silenceEndFrames: 5,
+    minSpeechFrames: 6,
+    onUtterance: u => utterances.push(u),
+  })
+
+  try {
+    // 25 frames (~500ms) of ~1200 RMS room noise (sine amplitude 1700 -> RMS ~1202)
+    const noise1200 = generateSinePcm16(960 * 25, { sampleRate: 48000, freq: 300, amplitude: 1700 })
+    for (const pkt of encodeOpusFrames(encoder, noise1200)) pipeline.pushRtpPayload(pkt)
+    assert.equal(utterances.length, 0)
+    assert.ok(pipeline.stats.noiseFloorRms > 800, `expected tracked noiseFloorRms, got ${pipeline.stats.noiseFloorRms}`)
+    assert.ok(pipeline.stats.effectiveVadThreshold >= 1800)
+
+    // 30 frames (~600ms) of louder ~2000 RMS room noise (sine amplitude 2830 -> RMS ~2001)
+    const noise2000 = generateSinePcm16(960 * 30, { sampleRate: 48000, freq: 300, amplitude: 2830 })
+    for (const pkt of encodeOpusFrames(encoder, noise2000)) pipeline.pushRtpPayload(pkt)
+    assert.equal(utterances.length, 0)
+
+    // Subsequent loud speech (amplitude 9000 -> RMS ~6364) segments cleanly
+    const speech = generateSinePcm16(960 * 10, { sampleRate: 48000, freq: 440, amplitude: 9000 })
+    const tailSilence = new Int16Array(960 * 6)
+    for (const pkt of encodeOpusFrames(encoder, speech)) pipeline.pushRtpPayload(pkt)
+    for (const pkt of encodeOpusFrames(encoder, tailSilence)) pipeline.pushRtpPayload(pkt)
+
+    assert.equal(utterances.length, 1)
+    assert.equal(pipeline.stats.utterances, 1)
+    assert.equal(pipeline.stats.droppedShortUtterances, 0)
+  } finally {
+    pipeline.close()
+    encoder.delete()
+  }
+})
+
+test('OpusVoicePipeline drops 3-frame transient burst shorter than minSpeechFrames silently', () => {
+  const encoder = new OpusScript(48000, 1, OpusScript.Application.VOIP)
+  const utterances = []
+  const pipeline = new OpusVoicePipeline({
+    bargeInFrames: 3,
+    minSpeechFrames: 6,
+    silenceEndFrames: 5,
+    onUtterance: u => utterances.push(u),
+  })
+
+  try {
+    // Feed 3 voiced frames (triggers onset at frame 3, total voiced < minSpeechFrames=6)
+    // followed by pure zero silence (note: ring-down adds <=1 voiced frame, so total stays <=4 < 6).
+    const burst = generateSinePcm16(960 * 3, { sampleRate: 48000, freq: 440, amplitude: 9000 })
+    const silence = new Int16Array(960 * 8)
+    for (const pkt of encodeOpusFrames(encoder, burst)) pipeline.pushRtpPayload(pkt)
+    for (const pkt of encodeOpusFrames(encoder, silence)) pipeline.pushRtpPayload(pkt)
+
+    assert.equal(utterances.length, 0)
+    assert.equal(pipeline.stats.utterances, 0)
+    assert.equal(pipeline.stats.droppedShortUtterances, 1)
+  } finally {
+    pipeline.close()
+    encoder.delete()
+  }
+})
+
+test('OpusVoicePipeline ignores ~2200 RMS speaker echo bleed during TTS but allows strong speech barge-in (<60ms)', async () => {
+  const encoder = new OpusScript(48000, 1, OpusScript.Application.VOIP)
+  let bargeIns = 0
+  const pipeline = new OpusVoicePipeline({
+    bargeInFrames: 3,
+    bargeInEnabled: true,
+    onBargeIn: () => { bargeIns += 1 },
+  })
+
+  try {
+    const tts24k = generateSinePcm16(24000, { sampleRate: 24000, freq: 300, amplitude: 5000 })
+    const ttsBuf = Buffer.from(tts24k.buffer, tts24k.byteOffset, tts24k.byteLength)
+    const speakPromise = pipeline.speakPcm24k(ttsBuf, { frameMs: 20 })
+
+    await new Promise(resolve => setTimeout(resolve, 35))
+    assert.equal(pipeline.stats.speaking, true)
+
+    // Speaker echo bleed (~2200 RMS -> amplitude 3110) must NOT trigger false barge-in
+    const echoBleed = generateSinePcm16(960 * 6, { sampleRate: 48000, freq: 300, amplitude: 3110 })
+    for (const pkt of encodeOpusFrames(encoder, echoBleed)) pipeline.pushRtpPayload(pkt)
+    assert.equal(pipeline.stats.speaking, true)
+    assert.equal(bargeIns, 0)
+    assert.equal(pipeline.stats.bargeIns, 0)
+
+    // Strong user speech (amplitude 9000 -> RMS ~6364) still barges in within <60ms
+    const tBarge = performance.now()
+    const strongSpeech = generateSinePcm16(960 * 3, { sampleRate: 48000, freq: 520, amplitude: 9000 })
+    for (const pkt of encodeOpusFrames(encoder, strongSpeech)) pipeline.pushRtpPayload(pkt)
+
+    const result = await speakPromise
+    const elapsedMs = performance.now() - tBarge
+    assert.equal(result.interrupted, true)
+    assert.ok(elapsedMs < 60, `expected barge-in stop <60ms, got ${elapsedMs.toFixed(1)}ms`)
+    assert.equal(bargeIns, 1)
+    assert.equal(pipeline.stats.bargeIns, 1)
+    assert.equal(pipeline.stats.speaking, false)
+  } finally {
+    pipeline.close()
+    encoder.delete()
+  }
+})

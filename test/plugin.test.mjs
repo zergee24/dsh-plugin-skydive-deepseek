@@ -99,8 +99,11 @@ test('Plugin lifecycle registers all 8 tools, starts/stops bridge cleanly, and e
     assert.equal(st0.framesCoalesced, 0)
     assert.equal(st0.voiceEnabled, true)
     assert.equal(st0.voiceUtterances, 0)
+    assert.equal(st0.voiceIgnored, 0)
     assert.equal(st0.voiceBargeIns, 0)
     assert.equal(st0.voiceTtsCount, 0)
+    assert.equal('voiceNoiseFloorRms' in st0, true)
+    assert.equal('voiceEffectiveThreshold' in st0, true)
     assert.equal('apiTransport' in st0, true)
     assert.equal('avgDecodeMs' in st0, true)
 

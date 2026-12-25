@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { DeepSeekSpeechClient, isVoiceStopCommand } from '../src/brain/deepseek-speech.mjs'
+import {
+  DeepSeekSpeechClient,
+  classifyVoiceTranscript,
+  isActionableVoiceTranscript,
+  isVoiceStopCommand,
+} from '../src/brain/deepseek-speech.mjs'
 
 test('isVoiceStopCommand detects concise Chinese and English stop commands ignoring punctuation', () => {
   for (const phrase of ['停', '停止。', '暂停！', '取消?', '别动', '不要动', '别点了', 'stop', 'STOP!', 'Cancel.', 'abort', 'pause...']) {
@@ -165,4 +170,52 @@ test('DeepSeekSpeechClient falls back to res.arrayBuffer when body is null and s
   for await (const c of client.synthesizeStream('hello')) chunks.push(c)
   assert.equal(called, 1)
   assert.deepEqual(Buffer.concat(chunks), Buffer.from([9, 8, 7, 6]))
+})
+
+test('classifyVoiceTranscript handles stop commands, bracket tags, empty, hallucinations, short noise, and real commands', () => {
+  // Stop commands (including bracketed noise tags and 1-char "停")
+  for (const input of ['停', 'stop!', '[噪音] 停。', '（背景音） 暂停！', '<noise> cancel?']) {
+    const res = classifyVoiceTranscript(input)
+    assert.equal(res.kind, 'stop', `expected stop for ${input}`)
+    assert.equal(res.reason, 'stop_command')
+    assert.equal(isActionableVoiceTranscript(input), true)
+  }
+  assert.equal(classifyVoiceTranscript('[噪音] 停。').cleanText, '停')
+
+  // Empty, punctuation-only, bracket-tag-only
+  for (const input of ['', '   ', '。。。！？', '[音乐]', '(笑声)', '【掌声】', '（噪音）', '<noise>', '♪ background music ♪', '♪']) {
+    const res = classifyVoiceTranscript(input)
+    assert.deepEqual(res, { kind: 'ignore', reason: 'empty', cleanText: '' }, `expected empty ignore for ${input}`)
+    assert.equal(isActionableVoiceTranscript(input), false)
+  }
+
+  // Hallucinations & filler sounds (Chinese + English)
+  for (const input of [
+    '字幕', '字幕组', '谢谢', '谢谢观看。', '感谢观看', '谢谢大家', '请不吝点赞', '订阅', '关注',
+    '拜拜', '再见', '嗯', '嗯嗯', '啊', '啊啊', '哦', '呃', '唉', '哈', '哈哈', '哈哈哈', '嘿', '喂', '嘶', '咳',
+    'uh', 'UM', 'ah', 'oh', 'hm', 'hmm', 'mm', 'mhm', 'eh', 'er', 'you', 'Thank You!', 'thanks',
+    'thank you for watching', 'thanks for watching', 'Subtitles', 'subtitles by', 'bye', 'music', 'applause', 'laughter',
+    '[音乐] 谢谢观看！',
+  ]) {
+    const res = classifyVoiceTranscript(input)
+    assert.equal(res.kind, 'ignore', `expected ignore for hallucination ${input}`)
+    assert.equal(res.reason, 'hallucination', `expected hallucination reason for ${input}`)
+    assert.equal(isActionableVoiceTranscript(input), false)
+  }
+
+  // Short noise vs valid short commands
+  for (const input of ['a', 'x', '12', '好', '玩', 'Z', '9']) {
+    const res = classifyVoiceTranscript(input)
+    assert.equal(res.kind, 'ignore', `expected too_short for ${input}`)
+    assert.equal(res.reason, 'too_short')
+    assert.equal(isActionableVoiceTranscript(input), false)
+  }
+  for (const input of ['点A', '2048', '向上', 'open wifi', '[音乐] 打开设置！', '（笑声） swipe left.']) {
+    const res = classifyVoiceTranscript(input)
+    assert.equal(res.kind, 'command', `expected command for ${input}`)
+    assert.equal(res.reason, 'actionable')
+    assert.equal(isActionableVoiceTranscript(input), true)
+  }
+  assert.equal(classifyVoiceTranscript('[音乐] 打开设置！').cleanText, '打开设置')
+  assert.equal(classifyVoiceTranscript('（笑声） swipe left.').cleanText, 'swipe left')
 })

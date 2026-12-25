@@ -140,6 +140,13 @@ export class OpusVoicePipeline {
   #channels
   #frameSamples
   #vadRmsThreshold
+  #vadNoiseMultiplier
+  #vadHysteresisRatio
+  #vadBargeInMultiplier
+  #vadNoiseAlphaDown
+  #vadNoiseAlphaUp
+  #vadMaxNoiseFloor
+  #minSpeechFrames
   #bargeInFrames
   #silenceEndFrames
   #preRollFrames
@@ -157,6 +164,8 @@ export class OpusVoicePipeline {
   #inSpeech = false
   #voicedStreak = 0
   #silenceStreak = 0
+  #noiseFloorRms = null
+  #utteranceVoicedFrames = 0
   #preRoll = []
   #utteranceFrames = []
 
@@ -167,6 +176,7 @@ export class OpusVoicePipeline {
   #rxPackets = 0
   #rxSpeechFrames = 0
   #utterances = 0
+  #droppedShortUtterances = 0
   #bargeIns = 0
   #ttsUtterances = 0
   #txPackets = 0
@@ -174,7 +184,14 @@ export class OpusVoicePipeline {
   constructor({
     sampleRate = 48000,
     channels = 1,
-    vadRmsThreshold = 500,
+    vadRmsThreshold = 1800,
+    vadNoiseMultiplier = 2.6,
+    vadHysteresisRatio = 0.72,
+    vadBargeInMultiplier = 1.6,
+    vadNoiseAlphaDown = 0.08,
+    vadNoiseAlphaUp = 0.015,
+    vadMaxNoiseFloor = 6000,
+    minSpeechFrames = 6,
     bargeInFrames = 3,
     silenceEndFrames = 28,
     preRollFrames = 10,
@@ -189,7 +206,14 @@ export class OpusVoicePipeline {
     this.#sampleRate = Number.isInteger(sampleRate) && sampleRate > 0 ? sampleRate : 48000
     this.#channels = Number.isInteger(channels) && channels > 0 ? channels : 1
     this.#frameSamples = Math.round((this.#sampleRate * FRAME_MS) / 1000)
-    this.#vadRmsThreshold = Number.isFinite(vadRmsThreshold) && vadRmsThreshold >= 0 ? vadRmsThreshold : 500
+    this.#vadRmsThreshold = Number.isFinite(vadRmsThreshold) && vadRmsThreshold >= 0 ? vadRmsThreshold : 1800
+    this.#vadNoiseMultiplier = Number.isFinite(vadNoiseMultiplier) && vadNoiseMultiplier >= 0 ? vadNoiseMultiplier : 2.6
+    this.#vadHysteresisRatio = Number.isFinite(vadHysteresisRatio) && vadHysteresisRatio > 0 ? vadHysteresisRatio : 0.72
+    this.#vadBargeInMultiplier = Number.isFinite(vadBargeInMultiplier) && vadBargeInMultiplier >= 1 ? vadBargeInMultiplier : 1.6
+    this.#vadNoiseAlphaDown = Number.isFinite(vadNoiseAlphaDown) && vadNoiseAlphaDown > 0 && vadNoiseAlphaDown <= 1 ? vadNoiseAlphaDown : 0.08
+    this.#vadNoiseAlphaUp = Number.isFinite(vadNoiseAlphaUp) && vadNoiseAlphaUp > 0 && vadNoiseAlphaUp <= 1 ? vadNoiseAlphaUp : 0.015
+    this.#vadMaxNoiseFloor = Number.isFinite(vadMaxNoiseFloor) && vadMaxNoiseFloor >= 0 ? vadMaxNoiseFloor : 6000
+    this.#minSpeechFrames = Number.isInteger(minSpeechFrames) && minSpeechFrames >= 1 ? minSpeechFrames : 6
     this.#bargeInFrames = Number.isInteger(bargeInFrames) && bargeInFrames >= 1 ? bargeInFrames : 3
     this.#silenceEndFrames = Number.isInteger(silenceEndFrames) && silenceEndFrames >= 1 ? silenceEndFrames : 28
     this.#preRollFrames = Number.isInteger(preRollFrames) && preRollFrames >= 0 ? preRollFrames : 10
@@ -202,12 +226,19 @@ export class OpusVoicePipeline {
     this.#onError = onError
   }
 
+  #computeOnsetThreshold() {
+    return Math.max(this.#vadRmsThreshold, (this.#noiseFloorRms ?? 0) * this.#vadNoiseMultiplier)
+  }
+
   get stats() {
     return {
       voiceReady: !this.#closed && typeof OpusScript === 'function',
       rxPackets: this.#rxPackets,
       rxSpeechFrames: this.#rxSpeechFrames,
       utterances: this.#utterances,
+      droppedShortUtterances: this.#droppedShortUtterances,
+      noiseFloorRms: this.#noiseFloorRms === null ? 0 : Math.round(this.#noiseFloorRms * 100) / 100,
+      effectiveVadThreshold: Math.round(this.#computeOnsetThreshold() * 100) / 100,
       bargeIns: this.#bargeIns,
       ttsUtterances: this.#ttsUtterances,
       txPackets: this.#txPackets,
@@ -231,18 +262,48 @@ export class OpusVoicePipeline {
     return this.#encoder
   }
 
+  #updateNoiseFloor(rms) {
+    if (this.#inSpeech || this.#speaking) return
+    if (this.#noiseFloorRms === null) {
+      if (rms < this.#vadRmsThreshold * 2.0) {
+        this.#noiseFloorRms = Math.min(rms, this.#vadRmsThreshold * 1.2, this.#vadMaxNoiseFloor)
+      }
+      return
+    }
+    const ceiling = Math.max(this.#vadRmsThreshold * 2.0, this.#noiseFloorRms * 2.0)
+    if (rms < ceiling) {
+      const alpha = rms < this.#noiseFloorRms ? this.#vadNoiseAlphaDown : this.#vadNoiseAlphaUp
+      const updated = this.#noiseFloorRms * (1 - alpha) + rms * alpha
+      this.#noiseFloorRms = Math.max(0, Math.min(this.#vadMaxNoiseFloor, updated))
+    }
+  }
+
   #isVoicedFrame(pcm) {
     const { rms, zcr } = computeRmsAndZcr(pcm)
-    return rms >= this.#vadRmsThreshold && zcr >= 0.002 && zcr <= 0.6
+    this.#updateNoiseFloor(rms)
+    const onsetThreshold = this.#computeOnsetThreshold()
+    let requiredRms = onsetThreshold
+    if (this.#speaking) {
+      requiredRms = onsetThreshold * this.#vadBargeInMultiplier
+    } else if (this.#inSpeech) {
+      requiredRms = onsetThreshold * this.#vadHysteresisRatio
+    }
+    return rms >= requiredRms && zcr >= 0.005 && zcr <= 0.40
   }
 
   #flushUtterance() {
     const frames = this.#utteranceFrames
+    const voicedFrames = this.#utteranceVoicedFrames
     this.#utteranceFrames = []
+    this.#utteranceVoicedFrames = 0
     this.#inSpeech = false
     this.#voicedStreak = 0
     this.#silenceStreak = 0
     if (frames.length === 0) return
+    if (voicedFrames < this.#minSpeechFrames) {
+      this.#droppedShortUtterances += 1
+      return
+    }
 
     let totalSamples = 0
     for (const f of frames) totalSamples += f.length
@@ -311,6 +372,7 @@ export class OpusVoicePipeline {
         if (this.#voicedStreak >= this.#bargeInFrames) {
           this.#inSpeech = true
           this.#silenceStreak = 0
+          this.#utteranceVoicedFrames = this.#voicedStreak
           this.#utteranceFrames = this.#preRoll
           this.#preRoll = []
 
@@ -343,6 +405,7 @@ export class OpusVoicePipeline {
     this.#utteranceFrames.push(pcm)
     if (isVoiced) {
       this.#silenceStreak = 0
+      this.#utteranceVoicedFrames += 1
     } else {
       this.#silenceStreak += 1
     }
@@ -518,6 +581,7 @@ export class OpusVoicePipeline {
     this.interrupt()
     this.#preRoll = []
     this.#utteranceFrames = []
+    this.#utteranceVoicedFrames = 0
     if (this.#decoder) {
       try { this.#decoder.delete() } catch {}
       this.#decoder = null

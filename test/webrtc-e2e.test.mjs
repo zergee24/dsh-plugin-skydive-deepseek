@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import OpusScript from 'opusscript'
 import { MediaStreamTrack, RTCPeerConnection, RtpHeader, RtpPacket, useH264, useOPUS } from 'werift'
 import { packetizeAnnexBToRtp } from '../src/media/h264-depacketizer.mjs'
 import { hasValidH264VideoAnswer } from '../src/protocol/skydive.mjs'
@@ -760,6 +761,189 @@ test('SkydiveBridgeServer voice SDP keeps sendrecv audio before video, handles a
     assert.equal(typeof health.voiceTtsCount, 'number')
   } finally {
     if (streamTimer) clearInterval(streamTimer)
+    await clientPc.close().catch(() => {})
+    await bridge.stop()
+  }
+})
+
+test('SkydiveBridgeServer ignores ASR noise/hallucinations during active goal loop without aborting turns', async () => {
+  const events = []
+  const transcripts = ['嗯', '...', '谢谢观看']
+  let asrIdx = 0
+  let turnsCompleted = 0
+  const encoder = new OpusScript(48000, 1, OpusScript.Application.VOIP)
+  const makeTone = (amp, freq = 350) => {
+    const pcm = new Int16Array(960)
+    for (let i = 0; i < 960; i++) {
+      pcm[i] = Math.round(amp * Math.sin((2 * Math.PI * freq * i) / 48000))
+    }
+    return Buffer.from(encoder.encode(Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength), 960))
+  }
+  const loudOpus = makeTone(9000)
+  const silenceOpus = Buffer.from([0xf8, 0xff, 0xfe])
+
+  const bridge = new SkydiveBridgeServer({
+    config: {
+      port: 0,
+      maxTurns: 5,
+      voiceEnabled: true,
+      voiceAutoSpeak: false,
+      decoderMode: 'stream',
+      settleMs: 120,
+      frameWaitMs: 4000,
+    },
+    speechClient: {
+      async transcribe() {
+        const text = transcripts[asrIdx % transcripts.length]
+        asrIdx += 1
+        return text
+      },
+      async *synthesizeStream() {},
+    },
+    async modelFn({ turn }) {
+      // Wait briefly on turns 1..2 so ambient noise utterances arrive while the goal loop is live.
+      if (turn <= 2) {
+        await new Promise(r => setTimeout(r, 180))
+      }
+      turnsCompleted = turn
+      if (turn < 3) {
+        return { thought: `turn ${turn}`, actions: [{ type: 'click', x: 500, y: 500 }], continue: true }
+      }
+      return { thought: 'all 3 turns done', actions: [{ type: 'task_finish', title: 'ok' }], continue: false }
+    },
+    onEvent: e => events.push(e),
+  })
+  await bridge.start()
+
+  const clientPc = new RTCPeerConnection({
+    codecs: { video: [useH264()], audio: [useOPUS()] },
+  })
+  let streamTimer = null
+  try {
+    const audioTrack = new MediaStreamTrack({ kind: 'audio' })
+    const audioTransceiver = clientPc.addTransceiver(audioTrack, { direction: 'sendrecv' })
+    const videoTrack = new MediaStreamTrack({ kind: 'video' })
+    const videoTransceiver = clientPc.addTransceiver(videoTrack, { direction: 'sendonly' })
+    const dc = clientPc.createDataChannel('skydive_v1')
+
+    const offer = await clientPc.createOffer()
+    await clientPc.setLocalDescription(offer)
+    await waitForIceComplete(clientPc)
+
+    const resp = await fetch(bridge.sdUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        session: { type: 'skydive', model: 'sd-fast', computer: { platform: 'android', drawing: { supported: ['label'] } } },
+        transport: { type: 'webrtc', sdp: clientPc.localDescription.sdp },
+      }),
+    })
+    assert.equal(resp.status, 201)
+    const handshake = await resp.json()
+
+    const annexB = generateTestH264AnnexB({ width: 360, height: 640, frames: 1 })
+    const videoPt = videoTransceiver.codecs.find(c => c.mimeType.toLowerCase() === 'video/h264')?.payloadType ?? 96
+    const audioPt = audioTransceiver.codecs.find(c => c.mimeType.toLowerCase() === 'audio/opus')?.payloadType ?? 111
+    let vSeq = 1
+    let vTs = 9000
+    let aSeq = 1
+    let aTs = 960
+    const sendKeyframe = () => {
+      const chunks = packetizeAnnexBToRtp(annexB, { startSeq: vSeq, timestamp: vTs, mtu: 1100 })
+      for (const ch of chunks) {
+        videoTrack.writeRtp(new RtpPacket(new RtpHeader({
+          payloadType: videoPt,
+          sequenceNumber: ch.sequenceNumber,
+          timestamp: ch.timestamp,
+          ssrc: 0x66778899,
+          marker: ch.marker,
+        }), ch.payload))
+      }
+      vSeq = (vSeq + chunks.length) & 0xffff
+      vTs = (vTs + 9000) >>> 0
+    }
+    const sendUtterance = () => {
+      for (let i = 0; i < 10; i++) {
+        audioTrack.writeRtp(new RtpPacket(new RtpHeader({
+          payloadType: audioPt,
+          sequenceNumber: aSeq,
+          timestamp: aTs,
+          ssrc: 0x778899aa,
+          marker: i === 0,
+        }), loudOpus))
+        aSeq = (aSeq + 1) & 0xffff
+        aTs = (aTs + 960) >>> 0
+      }
+      for (let i = 0; i < 32; i++) {
+        audioTrack.writeRtp(new RtpPacket(new RtpHeader({
+          payloadType: audioPt,
+          sequenceNumber: aSeq,
+          timestamp: aTs,
+          ssrc: 0x778899aa,
+          marker: false,
+        }), silenceOpus))
+        aSeq = (aSeq + 1) & 0xffff
+        aTs = (aTs + 960) >>> 0
+      }
+    }
+
+    const donePromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('ASR noise ignore E2E timed out')), 15000)
+      dc.stateChanged.subscribe(state => {
+        if (state === 'open') {
+          sendKeyframe()
+          streamTimer = setInterval(sendKeyframe, 150)
+        }
+      })
+      dc.onMessage.subscribe(raw => {
+        const msg = JSON.parse(typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8'))
+        if (msg.type === 'session.created') {
+          dc.send(JSON.stringify({
+            type: 'input.text.append',
+            event_id: 'evt_n1',
+            submission_id: 'sub_n1',
+            text: '完成三步测试',
+            source: 'typed',
+          }))
+          // Inject 3 noisy utterances spaced while the 3-turn goal runs.
+          setTimeout(sendUtterance, 80)
+          setTimeout(sendUtterance, 300)
+          setTimeout(sendUtterance, 520)
+        } else if (msg.type === 'computer.commands') {
+          dc.send(JSON.stringify({
+            type: 'computer.command.results',
+            event_id: `ack_${msg.batch_seq}`,
+            results: msg.updates.map(u => ({ command_id: u.command_id, status: 'succeeded', timestamp: Date.now() / 1000 })),
+          }))
+          if (msg.updates.some(u => u.command.type === 'computer.task.finish')) {
+            clearTimeout(timer)
+            resolve()
+          }
+        } else if (msg.type === 'error') {
+          clearTimeout(timer)
+          reject(new Error(`Unexpected bridge error: ${msg.code} ${msg.message}`))
+        }
+      })
+    })
+
+    await clientPc.setRemoteDescription({ type: 'answer', sdp: handshake.transport.sdp })
+    await donePromise
+    await new Promise(r => setTimeout(r, 250))
+
+    assert.equal(turnsCompleted, 3, 'active goal must finish all 3 turns without restart')
+    assert.equal(events.filter(e => e.type === 'goal.started').length, 1, 'hallucinations must not restart goal loop')
+    assert.equal(events.filter(e => e.type === 'voice.transcript').length, 0, 'ignored ASR must not emit voice.transcript')
+    const ignored = events.filter(e => e.type === 'voice.ignored')
+    assert.ok(ignored.length >= 3, `expected >= 3 voice.ignored events, got ${ignored.length}`)
+
+    const health = await fetch(`${bridge.url}/health`).then(r => r.json())
+    assert.ok(health.voiceIgnored >= 3, `expected health.voiceIgnored >= 3, got ${health.voiceIgnored}`)
+    assert.equal(health.stats.voiceIgnored, health.voiceIgnored)
+    assert.equal('voiceNoiseFloorRms' in health, true)
+    assert.equal('voiceEffectiveThreshold' in health, true)
+  } finally {
+    if (streamTimer) clearInterval(streamTimer)
+    encoder.delete()
     await clientPc.close().catch(() => {})
     await bridge.stop()
   }
